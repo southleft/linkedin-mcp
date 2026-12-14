@@ -58,7 +58,7 @@ async def analytics():
         data_provider=LinkedInDataProvider(pnd_client=pnd, enable_headless=False),
     )
     mcp = FastMCP("Offline analytics")
-    registered = await server.mcp.get_tools()
+    registered = {tool.name: tool for tool in await server.mcp.list_tools()}
     for name in TOOLS:
         mcp.add_tool(registered[name])
     set_context(app)

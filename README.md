@@ -4,7 +4,7 @@ Review direct messages and comments on your posts, prioritize questions and intr
 
 ## Get started
 
-Use Python 3.11 or newer and [uv](https://docs.astral.sh/uv/). From the repository root, run the following commands. Skip the copy if you already have a local configuration.
+Use Python 3.12 or newer and [uv](https://docs.astral.sh/uv/). From the repository root, run the following commands. Skip the copy if you already have a local configuration.
 
 ```sh
 uv sync --locked

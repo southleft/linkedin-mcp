@@ -253,7 +253,7 @@ async def test_host_observations_never_use_browser_or_providers(ctx):
 async def test_fastmcp_tools_drafts_and_send_guards(ctx):
     # Use actual registered tools and MCP schemas, with an isolated lifespan.
     mcp = FastMCP("Inbox test")
-    tools = await server.mcp.get_tools()
+    tools = {tool.name: tool for tool in await server.mcp.list_tools()}
     for name in (
         "send_message",
         "reply_to_conversation",
@@ -326,7 +326,7 @@ async def test_audience_counts_each_author_once_and_separates_answered_questions
             {"id": "c6", "actor_public_id": "peer", "text": "Can you send an estimate?"},
         ]
     )
-    result = await server.analyze_post_audience.fn(post_urn=POST)
+    result = await server.analyze_post_audience(post_urn=POST)
     assert result["audience_analysis"]["total_commenters"] == 2
     assert result["comments_checked"] == 6
     assert result["pending_by_intent"] == {
@@ -336,7 +336,7 @@ async def test_audience_counts_each_author_once_and_separates_answered_questions
     }
     assert [item["comment_id"] for item in result["questions_to_review"]] == ["c5"]
     ctx.data_provider.get_post_comments.side_effect = RuntimeError("provider unavailable")
-    assert not (await server.analyze_post_audience.fn(post_urn=POST))["success"]
+    assert not (await server.analyze_post_audience(post_urn=POST))["success"]
 
 
 async def test_ambiguous_publication_is_not_retried_via_legacy_client(ctx, monkeypatch):
@@ -347,7 +347,7 @@ async def test_ambiguous_publication_is_not_retried_via_legacy_client(ctx, monke
     official = Mock()
     official.create_text_post.side_effect = TimeoutError("upstream")
     monkeypatch.setattr(posts_client, "LinkedInPostsClient", lambda **_: official)
-    result = await server.create_post.fn("Example")
+    result = await server.create_post("Example")
     assert not result["success"] and "unconfirmed" in result["error"]
     official.create_text_post.assert_called_once()
     ctx.linkedin_client.create_post.assert_not_awaited()

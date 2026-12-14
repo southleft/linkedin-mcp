@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Require Python 3.12 or later. Upgrade FastMCP to 4.x and linkedin-api to 2.4, and refresh the lockfile for dependency advisories.
 - DM sends and comment creation now require `confirm_send=true`. DM delivery requires a verified existing direct thread. Marking a conversation seen requires `confirm_seen=true`.
 - An unconfirmed official text post no longer triggers a second publication attempt through the legacy client.
 - Use Playwright for the separate browser session. Polls no longer start an interactive sign-in. Restart the server after authentication.
