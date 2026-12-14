@@ -27,6 +27,13 @@ from typing import Any
 import httpx
 import structlog
 
+from linkedin_mcp.services.linkedin.post_data import (
+    ProviderReadError,
+    provider_comment,
+    provider_post,
+    provider_rows,
+)
+
 logger = structlog.get_logger(__name__)
 
 
@@ -171,8 +178,8 @@ class FreshLinkedInDataClient:
         except (PermissionError, RuntimeError):
             raise
         except Exception as e:
-            logger.error("Profile lookup error", url=linkedin_url, error=str(e))
-            raise RuntimeError(f"Fresh Data API error: {str(e)}")
+            logger.error("Profile lookup error", error_type=type(e).__name__)
+            raise RuntimeError("Fresh Data API profile lookup failed") from None
 
     async def search_profiles(
         self,
@@ -199,7 +206,7 @@ class FreshLinkedInDataClient:
             title_keywords: Filter by job title keywords
             company_names: Filter by current company names
             company_ids: Filter by LinkedIn company IDs
-            locations: Filter by location names
+            locations: Retained for compatibility. Use geo_codes to filter locations.
             geo_codes: Filter by LinkedIn geo codes
             industries: Filter by industry codes
             seniority_levels: Filter by seniority (e.g., "Director", "VP")
@@ -211,8 +218,11 @@ class FreshLinkedInDataClient:
         """
         client = await self._get_client()
 
+        if locations:
+            logger.warning("Location names are unsupported in profile searches. Use geo_codes to filter.")
+
         # Build search parameters
-        search_params = {}
+        search_params: dict[str, str | list[str] | list[int]] = {}
         if query:
             search_params["keywords"] = query
         if first_name:
@@ -468,7 +478,7 @@ class FreshLinkedInDataClient:
         """
         client = await self._get_client()
 
-        search_params = {"query": query}
+        search_params: dict[str, str | list[str] | list[int]] = {"query": query}
         if industries:
             search_params["industry_codes"] = industries
         if company_sizes:
@@ -529,21 +539,18 @@ class FreshLinkedInDataClient:
         Returns:
             List of employee profile dicts
         """
-        search_params = {}
-        if company_id:
-            search_params["current_company_ids"] = [int(company_id)]
-        if company_name:
-            search_params["current_company_names"] = [company_name]
-        if title_keywords:
-            search_params["title_keywords"] = title_keywords
-
-        return await self.search_profiles(**search_params, limit=limit)
+        return await self.search_profiles(
+            company_ids=[int(company_id)] if company_id else None,
+            company_names=[company_name] if company_name else None,
+            title_keywords=title_keywords,
+            limit=limit,
+        )
 
     # =========================================================================
     # Normalization Methods
     # =========================================================================
 
-    def _normalize_profile(self, data: dict) -> dict[str, Any]:
+    def _normalize_profile(self, data: dict[str, Any]) -> dict[str, Any]:
         """Normalize profile data to consistent format."""
         return {
             "id": data.get("profile_id") or data.get("public_id") or data.get("urn", "").split(":")[-1],
@@ -570,7 +577,9 @@ class FreshLinkedInDataClient:
             "source": "fresh_data_api",
         }
 
-    def _normalize_experiences(self, experiences: list) -> list[dict]:
+    def _normalize_experiences(
+        self, experiences: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
         """Normalize experience data."""
         normalized = []
         for exp in experiences:
@@ -586,7 +595,9 @@ class FreshLinkedInDataClient:
             })
         return normalized
 
-    def _normalize_education(self, education: list) -> list[dict]:
+    def _normalize_education(
+        self, education: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
         """Normalize education data."""
         normalized = []
         for edu in education:
@@ -603,7 +614,7 @@ class FreshLinkedInDataClient:
             })
         return normalized
 
-    def _normalize_company(self, data: dict) -> dict[str, Any]:
+    def _normalize_company(self, data: dict[str, Any]) -> dict[str, Any]:
         """Normalize company data to consistent format."""
         return {
             "id": data.get("company_id") or data.get("id"),
@@ -663,47 +674,38 @@ class FreshLinkedInDataClient:
         all_posts: list[dict[str, Any]] = []
         start = 0
 
-        try:
-            while len(all_posts) < limit:
-                params = {
-                    "linkedin_url": linkedin_url,
-                    "type": post_type,
-                    "start": start,
-                }
+        previous_page = None
+        while len(all_posts) < limit:
+            params = {
+                "linkedin_url": linkedin_url,
+                "type": post_type,
+                "start": start,
+            }
 
-                response = await client.get(
-                    f"{self.API_BASE}/get-profile-posts",
-                    params=params,
-                )
+            response = await client.get(
+                f"{self.API_BASE}/get-profile-posts",
+                params=params,
+            )
 
-                if response.status_code == 200:
-                    data = response.json()
-                    posts = data.get("data", [])
-                    if not posts:
+            if response.status_code == 200:
+                posts = provider_rows(response.json())
+                if not posts:
+                    break
+                if posts == previous_page:
+                    raise ValueError("Repeated posts page from Fresh Data")
+                previous_page = posts
+
+                for post in posts:
+                    all_posts.append(self._normalize_post(post))
+                    if len(all_posts) >= limit:
                         break
 
-                    for post in posts:
-                        all_posts.append(self._normalize_post(post))
-                        if len(all_posts) >= limit:
-                            break
+                start += 50  # Pagination increment
+            else:
+                raise ProviderReadError(response.status_code)
 
-                    start += 50  # Pagination increment
-                elif response.status_code == 403:
-                    error_msg = response.json().get("message", "Access denied")
-                    logger.error("Fresh Data API subscription required", error=error_msg)
-                    raise PermissionError(f"Fresh Data API: {error_msg}")
-                else:
-                    logger.error("Failed to get posts", status=response.status_code)
-                    break
-
-            logger.info("Profile posts retrieved", count=len(all_posts))
-            return all_posts[:limit]
-
-        except PermissionError:
-            raise
-        except Exception as e:
-            logger.error("Profile posts error", error=str(e))
-            return []
+        logger.info("Profile posts retrieved", count=len(all_posts))
+        return all_posts[:limit]
 
     async def get_company_posts(
         self,
@@ -779,7 +781,7 @@ class FreshLinkedInDataClient:
     async def get_post_comments(
         self,
         post_urn: str,
-        sort_by: str = "relevance",
+        sort_by: str = "recent",
         limit: int = 50,
     ) -> list[dict[str, Any]]:
         """
@@ -797,46 +799,38 @@ class FreshLinkedInDataClient:
         all_comments: list[dict[str, Any]] = []
         page = 0
 
-        try:
-            while len(all_comments) < limit:
-                params = {
-                    "urn": post_urn,
-                    "sort_by": "Most relevant" if sort_by == "relevance" else "Most recent",
-                    "page": page,
-                }
+        previous_page = None
+        while len(all_comments) < limit:
+            params = {
+                "urn": post_urn,
+                "sort_by": "Most relevant" if sort_by == "relevance" else "Most recent",
+                "page": page,
+            }
 
-                response = await client.get(
-                    f"{self.API_BASE}/get-post-comments",
-                    params=params,
-                )
+            response = await client.get(
+                f"{self.API_BASE}/get-post-comments",
+                params=params,
+            )
 
-                if response.status_code == 200:
-                    data = response.json()
-                    comments = data.get("data", [])
-                    if not comments:
+            if response.status_code == 200:
+                comments = provider_rows(response.json())
+                if not comments:
+                    break
+                if comments == previous_page:
+                    raise ValueError("Repeated comments page from Fresh Data")
+                previous_page = comments
+
+                for comment in comments:
+                    all_comments.append(self._normalize_comment(comment))
+                    if len(all_comments) >= limit:
                         break
 
-                    for comment in comments:
-                        all_comments.append(self._normalize_comment(comment))
-                        if len(all_comments) >= limit:
-                            break
+                page += 1
+            else:
+                raise ProviderReadError(response.status_code)
 
-                    page += 1
-                elif response.status_code == 403:
-                    error_msg = response.json().get("message", "Access denied")
-                    raise PermissionError(f"Fresh Data API: {error_msg}")
-                else:
-                    logger.error("Failed to get comments", status=response.status_code)
-                    break
-
-            logger.info("Post comments retrieved", count=len(all_comments))
-            return all_comments[:limit]
-
-        except PermissionError:
-            raise
-        except Exception as e:
-            logger.error("Post comments error", error=str(e))
-            return []
+        logger.info("Post comments retrieved", count=len(all_comments))
+        return all_comments[:limit]
 
     async def get_post_reactions(
         self,
@@ -861,7 +855,7 @@ class FreshLinkedInDataClient:
 
         try:
             while len(all_reactors) < limit:
-                params = {
+                params: dict[str, str | int] = {
                     "urn": post_urn,
                     "type": reaction_type,
                     "page": page,
@@ -875,7 +869,6 @@ class FreshLinkedInDataClient:
                 if response.status_code == 200:
                     data = response.json()
                     reactors = data.get("data", [])
-                    total_count = data.get("total_count", 0)
 
                     if not reactors:
                         break
@@ -993,65 +986,11 @@ class FreshLinkedInDataClient:
             logger.error("Post search error", error=str(e))
             return []
 
-    def _normalize_post(self, data: dict) -> dict[str, Any]:
-        """Normalize post data to consistent format.
+    def _normalize_post(self, data: dict[str, Any]) -> dict[str, Any]:
+        return provider_post(data, "fresh_data_api")
 
-        Includes both nested and flat field names for compatibility with
-        analytics functions that expect numLikes/numComments.
-        """
-        num_likes = data.get("num_likes", 0) or 0
-        num_comments = data.get("num_comments", 0) or 0
-        num_reposts = data.get("num_reposts", 0) or 0
-        text_content = data.get("text") or data.get("commentary") or ""
-
-        return {
-            "urn": data.get("urn") or data.get("post_urn"),
-            "text": text_content,
-            "commentary": text_content,  # Alias for analytics compatibility
-            "post_url": data.get("post_url") or data.get("url"),
-            "author": {
-                "name": data.get("poster_name") or data.get("author_name"),
-                "headline": data.get("poster_headline") or data.get("author_headline"),
-                "profile_url": data.get("poster_linkedin_url") or data.get("author_url"),
-                "profile_image": data.get("poster_image_url") or data.get("author_image"),
-            },
-            # Nested format (new style)
-            "engagement": {
-                "likes": num_likes,
-                "comments": num_comments,
-                "reposts": num_reposts,
-            },
-            # Flat format (for analytics compatibility)
-            "numLikes": num_likes,
-            "numComments": num_comments,
-            "numReposts": num_reposts,
-            "media": {
-                "images": data.get("images", []),
-                "video": data.get("video"),
-                "document": data.get("document"),
-            },
-            "posted_at": data.get("time") or data.get("posted_at"),
-            "source": "fresh_data_api",
-        }
-
-    def _normalize_comment(self, data: dict) -> dict[str, Any]:
-        """Normalize comment data to consistent format."""
-        return {
-            "id": data.get("comment_id") or data.get("id"),
-            "text": data.get("text") or data.get("comment"),
-            "author": {
-                "name": data.get("commenter_name") or data.get("author_name"),
-                "headline": data.get("commenter_headline") or data.get("author_headline"),
-                "profile_url": data.get("commenter_linkedin_url") or data.get("author_url"),
-                "profile_image": data.get("commenter_image_url") or data.get("author_image"),
-            },
-            "engagement": {
-                "likes": data.get("num_likes", 0),
-                "replies": data.get("num_replies", 0),
-            },
-            "posted_at": data.get("time") or data.get("posted_at"),
-            "source": "fresh_data_api",
-        }
+    def _normalize_comment(self, data: dict[str, Any]) -> dict[str, Any]:
+        return provider_comment(data, "fresh_data_api")
 
     # =========================================================================
     # Status Methods

@@ -17,17 +17,17 @@ brittle - it relies on session cookies that expire and is prone to bot detection
 All operations happen in the background without any visible UI.
 """
 
-import asyncio
+from contextlib import suppress
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 
-from linkedin_mcp.core.exceptions import (
-    LinkedInAPIError,
-    LinkedInAuthError,
-    format_error_response,
-)
+from linkedin_mcp.core.exceptions import LinkedInAPIError
 from linkedin_mcp.core.logging import get_logger
+from linkedin_mcp.services.linkedin.headless_scraper import HeadlessLinkedInScraper
+from linkedin_mcp.services.linkedin.post_data import ProviderReadError
 
 if TYPE_CHECKING:
+    from linkedin_mcp.services.linkedin.enhanced_client import EnhancedLinkedInClient
     from linkedin_mcp.services.linkedin.fresh_data_client import FreshLinkedInDataClient
     from linkedin_mcp.services.linkedin.marketing_client import LinkedInMarketingClient
     from linkedin_mcp.services.linkedin.professional_network_data_client import (
@@ -35,6 +35,9 @@ if TYPE_CHECKING:
     )
 
 logger = get_logger(__name__)
+
+# These client methods raise on failed or malformed reads. An empty page is valid.
+_EMPTY_PAGES = {"get_post_comments", "get_profile_posts"}
 
 
 class LinkedInDataProvider:
@@ -106,8 +109,8 @@ class LinkedInDataProvider:
         self._enable_enhanced = enable_enhanced
         self._enable_headless = enable_headless
 
-        self._enhanced = None
-        self._headless = None
+        self._enhanced: EnhancedLinkedInClient | None = None
+        self._headless: HeadlessLinkedInScraper | None = None
         self._initialized = False
 
         # Track which sources are working
@@ -129,6 +132,7 @@ class LinkedInDataProvider:
             "headless": 0,
             "primary": 0,
         }
+        self._paused_until: dict[str, float] = {}
         self._failure_threshold = 3  # Skip source after this many consecutive failures
 
     async def initialize(self) -> None:
@@ -176,11 +180,7 @@ class LinkedInDataProvider:
             return False
 
         try:
-            from linkedin_mcp.services.linkedin.headless_scraper import (
-                HeadlessLinkedInScraper,
-            )
-
-            self._headless = HeadlessLinkedInScraper(headless=True)
+            self._headless = HeadlessLinkedInScraper(headless=True, persist_session=False)
             await self._headless.initialize()
             await self._headless.set_cookies(
                 li_at=self._cookies.get("li_at", ""),
@@ -195,6 +195,8 @@ class LinkedInDataProvider:
 
     def _should_skip_source(self, source: str) -> bool:
         """Check if a source should be skipped due to repeated failures."""
+        if source in self._paused_until and monotonic() >= self._paused_until[source]:
+            self.reset_source(source)
         if not self._source_status.get(source, False):
             return True
         return self._failure_counts.get(source, 0) >= self._failure_threshold
@@ -209,7 +211,7 @@ class LinkedInDataProvider:
         self._failure_counts[source] = self._failure_counts.get(source, 0) + 1
         logger.warning(
             f"Data source {source} failed",
-            error=str(error),
+            error_type=type(error).__name__,
             failure_count=self._failure_counts[source],
         )
 
@@ -217,10 +219,27 @@ class LinkedInDataProvider:
         if self._failure_counts[source] >= self._failure_threshold:
             logger.warning(f"Disabling {source} due to repeated failures")
             self._source_status[source] = False
+            # Long-running MCP sessions should recover from transient failures.
+            self._paused_until[source] = monotonic() + 300
 
-    async def _try_pnd(self, method_name: str, *args, **kwargs) -> dict | None:
+    async def _try_pnd(
+        self,
+        method_name: str,
+        *args: Any,
+        _issues: dict[str, str | int] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any] | None:
         """Try Professional Network Data API (RapidAPI) - MOST RELIABLE."""
-        if not self._pnd or self._should_skip_source("pnd"):
+        if not self._pnd:
+            return None
+        if self._should_skip_source("pnd"):
+            if _issues is not None:
+                _issues["pnd"] = "paused"
+            return None
+
+        if method_name == "get_post_comments" and args and not str(args[0]).startswith("urn:li:activity:"):
+            if _issues is not None:
+                _issues["pnd"] = "activity_required"
             return None
 
         try:
@@ -234,20 +253,22 @@ class LinkedInDataProvider:
                 logger.info("PND API returned None, trying next source")
                 return None
             # Handle empty list/dict results (PND client returns [] on error)
-            if isinstance(result, (list, dict)) and len(result) == 0:
+            if isinstance(result, (list, dict)) and not result and method_name not in _EMPTY_PAGES:
                 logger.info("PND API returned empty results, trying next source")
                 return None
             # Handle error responses from PND API
             if isinstance(result, dict) and result.get("error"):
-                logger.info("PND API returned error, trying next source", error=result.get("error"))
+                logger.info("PND API returned an error, trying next source")
                 return None
             self._record_success("pnd")
             return {"data": result, "source": "pnd_api"}
         except Exception as e:
+            if _issues is not None:
+                _issues["pnd"] = e.status if isinstance(e, ProviderReadError) else "unavailable"
             self._record_failure("pnd", e)
             return None
 
-    async def _try_primary(self, method_name: str, *args, **kwargs) -> dict | None:
+    async def _try_primary(self, method_name: str, *args: Any, **kwargs: Any) -> dict[str, Any] | None:
         """Try primary client (tomquirk/linkedin-api) - LEAST RELIABLE, try last."""
         if not self._primary or self._should_skip_source("primary"):
             return None
@@ -264,7 +285,7 @@ class LinkedInDataProvider:
             self._record_failure("primary", e)
             return None
 
-    async def _try_marketing(self, method_name: str, *args, **kwargs) -> dict | None:
+    async def _try_marketing(self, method_name: str, *args: Any, **kwargs: Any) -> dict[str, Any] | None:
         """Try LinkedIn Marketing API client (Community Management)."""
         if not self._marketing or self._should_skip_source("marketing"):
             return None
@@ -283,9 +304,19 @@ class LinkedInDataProvider:
             self._record_failure("marketing", e)
             return None
 
-    async def _try_fresh_data(self, method_name: str, *args, **kwargs) -> dict | None:
+    async def _try_fresh_data(
+        self,
+        method_name: str,
+        *args: Any,
+        _issues: dict[str, str | int] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any] | None:
         """Try Fresh LinkedIn Data API (RapidAPI)."""
-        if not self._fresh_data or self._should_skip_source("fresh_data"):
+        if not self._fresh_data:
+            return None
+        if self._should_skip_source("fresh_data"):
+            if _issues is not None:
+                _issues["fresh_data"] = "paused"
             return None
 
         try:
@@ -295,16 +326,18 @@ class LinkedInDataProvider:
 
             result = await method(*args, **kwargs)
             # Return None for empty results so fallback chain continues
-            if result is None or (isinstance(result, list) and len(result) == 0):
+            if result is None or (result == [] and method_name not in _EMPTY_PAGES):
                 logger.info("Fresh Data API returned empty results, trying next source")
                 return None
             self._record_success("fresh_data")
             return {"data": result, "source": "fresh_data_api"}
         except Exception as e:
+            if _issues is not None:
+                _issues["fresh_data"] = e.status if isinstance(e, ProviderReadError) else "unavailable"
             self._record_failure("fresh_data", e)
             return None
 
-    async def _try_enhanced(self, method_name: str, *args, **kwargs) -> dict | None:
+    async def _try_enhanced(self, method_name: str, *args: Any, **kwargs: Any) -> dict[str, Any] | None:
         """Try enhanced HTTP client."""
         if not self._enhanced or self._should_skip_source("enhanced"):
             return None
@@ -321,12 +354,14 @@ class LinkedInDataProvider:
             self._record_failure("enhanced", e)
             return None
 
-    async def _try_headless(self, method_name: str, *args, **kwargs) -> dict | None:
+    async def _try_headless(self, method_name: str, *args: Any, **kwargs: Any) -> dict[str, Any] | None:
         """Try headless browser scraper."""
         if self._should_skip_source("headless"):
             return None
 
-        # Initialize lazily
+        # Avoid launching a browser for methods the scraper cannot perform.
+        if not hasattr(HeadlessLinkedInScraper, method_name):
+            return None
         if not await self._init_headless_if_needed():
             return None
 
@@ -345,8 +380,8 @@ class LinkedInDataProvider:
     async def _execute_with_fallback(
         self,
         method_name: str,
-        *args,
-        **kwargs,
+        *args: Any,
+        **kwargs: Any,
     ) -> dict[str, Any]:
         """
         Execute method with automatic fallback through data sources.
@@ -372,34 +407,19 @@ class LinkedInDataProvider:
         Raises:
             LinkedInAPIError: If all sources fail
         """
-        errors = []
-
-        # 1. Try PND API first (Professional Network Data - MOST RELIABLE)
-        result = await self._try_pnd(method_name, *args, **kwargs)
-        if result:
-            return result
-
-        # 2. Try Fresh Data API (RapidAPI - reliable when subscribed)
-        result = await self._try_fresh_data(method_name, *args, **kwargs)
-        if result:
-            return result
-
-        # 3. Try enhanced (curl_cffi with anti-detection)
-        result = await self._try_enhanced(method_name, *args, **kwargs)
-        if result:
-            logger.info(f"Falling back to enhanced client for {method_name}")
-            return result
-
-        # 4. Try headless (browser scraper)
-        result = await self._try_headless(method_name, *args, **kwargs)
-        if result:
-            logger.info(f"Falling back to headless scraper for {method_name}")
-            return result
-
-        # 5. Try primary (tomquirk/linkedin-api) - LAST, most brittle
-        result = await self._try_primary(method_name, *args, **kwargs)
-        if result:
-            logger.info(f"Falling back to unofficial API for {method_name}")
+        # Keep diagnostics on the individual request. Simultaneous checks must
+        # not inherit another caller's failures or expose upstream response bodies.
+        issues: dict[str, str | int] | None = {} if method_name in _EMPTY_PAGES else None
+        result = await self._try_pnd(method_name, *args, _issues=issues, **kwargs)
+        if result is None:
+            result = await self._try_fresh_data(method_name, *args, _issues=issues, **kwargs)
+        for fallback in (self._try_enhanced, self._try_headless, self._try_primary):
+            if result is not None:
+                break
+            result = await fallback(method_name, *args, **kwargs)
+        if result is not None:
+            if issues:
+                result["provider_issues"] = issues
             return result
 
         # All sources failed
@@ -407,6 +427,7 @@ class LinkedInDataProvider:
             f"All data sources failed for {method_name}",
             details={
                 "method": method_name,
+                "provider_issues": issues or {},
                 "sources_tried": ["pnd", "fresh_data", "enhanced", "headless", "primary"],
                 "suggestion": "Check API keys or try refreshing cookies: linkedin-mcp-auth extract-cookies",
             },
@@ -580,8 +601,6 @@ class LinkedInDataProvider:
         Returns:
             Organization data with source information
         """
-        errors = []
-
         # Try Marketing API (official Community Management API)
         if organization_id:
             result = await self._try_marketing("get_organization", organization_id)
@@ -780,7 +799,7 @@ class LinkedInDataProvider:
         sources_tried.append("fresh_data_api")
 
         # Build search kwargs for simplified clients
-        search_kwargs = {"limit": limit}
+        search_kwargs: dict[str, int | str] = {"limit": limit}
         if query:
             search_kwargs["keywords"] = query
         if title_keywords and len(title_keywords) > 0:
@@ -880,6 +899,7 @@ class LinkedInDataProvider:
             source: Source name ("primary", "enhanced", "headless")
         """
         if source in self._failure_counts:
+            self._paused_until.pop(source, None)
             self._failure_counts[source] = 0
             self._source_status[source] = True
             logger.info(f"Reset source: {source}")
@@ -891,35 +911,10 @@ class LinkedInDataProvider:
 
     async def close(self) -> None:
         """Close all data sources."""
-        if self._pnd:
-            try:
-                await self._pnd.close()
-            except Exception:
-                pass
-
-        if self._marketing:
-            try:
-                await self._marketing.close()
-            except Exception:
-                pass
-
-        if self._fresh_data:
-            try:
-                await self._fresh_data.close()
-            except Exception:
-                pass
-
-        if self._enhanced:
-            try:
-                await self._enhanced.close()
-            except Exception:
-                pass
-
-        if self._headless:
-            try:
-                await self._headless.close()
-            except Exception:
-                pass
+        for client in (self._pnd, self._marketing, self._fresh_data, self._enhanced, self._headless):
+            if client is not None:
+                with suppress(Exception):
+                    await client.close()
 
         logger.info("LinkedIn data provider closed")
 

@@ -8,9 +8,10 @@ Uses the `keyring` library to store OAuth tokens and cookies securely in:
 """
 
 import json
-from dataclasses import dataclass
+from contextlib import suppress
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any, Optional
+from typing import Any
 
 import keyring
 import structlog
@@ -31,11 +32,11 @@ UNOFFICIAL_METADATA_KEY = "unofficial_metadata"
 class TokenData:
     """OAuth token data with expiration tracking."""
 
-    access_token: str
+    access_token: str = field(repr=False)
     expires_at: datetime
     scopes: list[str]
     token_type: str = "Bearer"
-    created_at: Optional[datetime] = None
+    created_at: datetime | None = None
 
     def __post_init__(self) -> None:
         if self.created_at is None:
@@ -44,23 +45,23 @@ class TokenData:
     @property
     def is_expired(self) -> bool:
         """Check if token has expired."""
-        return datetime.now() >= self.expires_at
+        return datetime.now(self.expires_at.tzinfo) >= self.expires_at
 
     @property
     def expires_soon(self) -> bool:
         """Check if token expires within 7 days."""
-        return datetime.now() >= self.expires_at - timedelta(days=7)
+        return datetime.now(self.expires_at.tzinfo) >= self.expires_at - timedelta(days=7)
 
     @property
     def days_until_expiry(self) -> int:
         """Get number of days until token expires."""
-        delta = self.expires_at - datetime.now()
+        delta = self.expires_at - datetime.now(self.expires_at.tzinfo)
         return max(0, delta.days)
 
     @property
     def seconds_until_expiry(self) -> int:
         """Get number of seconds until token expires."""
-        delta = self.expires_at - datetime.now()
+        delta = self.expires_at - datetime.now(self.expires_at.tzinfo)
         return max(0, int(delta.total_seconds()))
 
     def to_dict(self) -> dict[str, Any]:
@@ -111,7 +112,15 @@ def store_official_token(token_data: TokenData) -> bool:
             "token_type": token_data.token_type,
             "created_at": token_data.created_at.isoformat() if token_data.created_at else None,
         }
-        keyring.set_password(SERVICE_NAME, OFFICIAL_METADATA_KEY, json.dumps(metadata))
+        saved_metadata = json.dumps(metadata)
+        keyring.set_password(SERVICE_NAME, OFFICIAL_METADATA_KEY, saved_metadata)
+        # Some keyring backends silently drop writes.
+        if (
+            keyring.get_password(SERVICE_NAME, OFFICIAL_TOKEN_KEY) != token_data.access_token
+            or keyring.get_password(SERVICE_NAME, OFFICIAL_METADATA_KEY) != saved_metadata
+        ):
+            logger.error("Unable to verify OAuth token storage")
+            return False
 
         logger.info(
             "Stored official OAuth token in keychain",
@@ -120,13 +129,15 @@ def store_official_token(token_data: TokenData) -> bool:
         return True
 
     except Exception as e:
-        logger.error("Failed to store official token", error=str(e))
+        logger.error("Failed to store official token", error_type=type(e).__name__)
         return False
 
 
-def get_official_token() -> Optional[TokenData]:
+def get_official_token(*, include_expired: bool = False) -> TokenData | None:
     """
     Retrieve official OAuth token from system keychain.
+
+    Use include_expired only to report expiration, never to authorize a request.
 
     Returns:
         TokenData if found and valid, None otherwise
@@ -153,7 +164,7 @@ def get_official_token() -> Optional[TokenData]:
 
         if token_data.is_expired:
             logger.warning("Official token has expired")
-            return None
+            return token_data if include_expired else None
 
         if token_data.expires_soon:
             logger.warning(
@@ -164,7 +175,7 @@ def get_official_token() -> Optional[TokenData]:
         return token_data
 
     except Exception as e:
-        logger.error("Failed to retrieve official token", error=str(e))
+        logger.error("Failed to retrieve official token", error_type=type(e).__name__)
         return None
 
 
@@ -176,21 +187,22 @@ def delete_official_token() -> bool:
         True if successful, False otherwise
     """
     try:
-        try:
+        with suppress(keyring.errors.PasswordDeleteError):
             keyring.delete_password(SERVICE_NAME, OFFICIAL_TOKEN_KEY)
-        except keyring.errors.PasswordDeleteError:
-            pass
 
-        try:
+        with suppress(keyring.errors.PasswordDeleteError):
             keyring.delete_password(SERVICE_NAME, OFFICIAL_METADATA_KEY)
-        except keyring.errors.PasswordDeleteError:
-            pass
 
+        if keyring.get_password(SERVICE_NAME, OFFICIAL_TOKEN_KEY) or keyring.get_password(
+            SERVICE_NAME, OFFICIAL_METADATA_KEY
+        ):
+            logger.error("Could not verify removal of official OAuth token")
+            return False
         logger.info("Deleted official OAuth token from keychain")
         return True
 
     except Exception as e:
-        logger.error("Failed to delete official token", error=str(e))
+        logger.error("Failed to delete official token", error_type=type(e).__name__)
         return False
 
 
@@ -201,10 +213,10 @@ def delete_official_token() -> bool:
 class CookieData:
     """Cookie data for unofficial API authentication."""
 
-    li_at: str  # Primary authentication cookie
-    jsessionid: Optional[str] = None
-    extracted_at: Optional[datetime] = None
-    browser: Optional[str] = None
+    li_at: str = field(repr=False)
+    jsessionid: str | None = field(default=None, repr=False)
+    extracted_at: datetime | None = None
+    browser: str | None = None
 
     def __post_init__(self) -> None:
         if self.extracted_at is None:
@@ -215,14 +227,14 @@ class CookieData:
         """Check if cookies are older than 24 hours (may need refresh)."""
         if self.extracted_at is None:
             return True
-        return datetime.now() >= self.extracted_at + timedelta(hours=24)
+        return datetime.now(self.extracted_at.tzinfo) >= self.extracted_at + timedelta(hours=24)
 
     @property
     def hours_since_extraction(self) -> int:
         """Get hours since cookies were extracted."""
         if self.extracted_at is None:
             return 999
-        delta = datetime.now() - self.extracted_at
+        delta = datetime.now(self.extracted_at.tzinfo) - self.extracted_at
         return int(delta.total_seconds() / 3600)
 
     def to_dict(self) -> dict[str, Any]:
@@ -269,7 +281,14 @@ def store_unofficial_cookies(cookie_data: CookieData) -> bool:
             else None,
             "browser": cookie_data.browser,
         }
-        keyring.set_password(SERVICE_NAME, UNOFFICIAL_METADATA_KEY, json.dumps(metadata))
+        saved_metadata = json.dumps(metadata)
+        keyring.set_password(SERVICE_NAME, UNOFFICIAL_METADATA_KEY, saved_metadata)
+        if (
+            keyring.get_password(SERVICE_NAME, UNOFFICIAL_COOKIES_KEY) != cookie_data.li_at
+            or keyring.get_password(SERVICE_NAME, UNOFFICIAL_METADATA_KEY) != saved_metadata
+        ):
+            logger.error("Unable to verify cookie storage")
+            return False
 
         logger.info(
             "Stored unofficial cookies in keychain",
@@ -278,11 +297,11 @@ def store_unofficial_cookies(cookie_data: CookieData) -> bool:
         return True
 
     except Exception as e:
-        logger.error("Failed to store unofficial cookies", error=str(e))
+        logger.error("Failed to store unofficial cookies", error_type=type(e).__name__)
         return False
 
 
-def get_unofficial_cookies() -> Optional[CookieData]:
+def get_unofficial_cookies() -> CookieData | None:
     """
     Retrieve unofficial API cookies from system keychain.
 
@@ -317,7 +336,7 @@ def get_unofficial_cookies() -> Optional[CookieData]:
         return cookie_data
 
     except Exception as e:
-        logger.error("Failed to retrieve unofficial cookies", error=str(e))
+        logger.error("Failed to retrieve unofficial cookies", error_type=type(e).__name__)
         return None
 
 
@@ -329,19 +348,20 @@ def delete_unofficial_cookies() -> bool:
         True if successful, False otherwise
     """
     try:
-        try:
+        with suppress(keyring.errors.PasswordDeleteError):
             keyring.delete_password(SERVICE_NAME, UNOFFICIAL_COOKIES_KEY)
-        except keyring.errors.PasswordDeleteError:
-            pass
 
-        try:
+        with suppress(keyring.errors.PasswordDeleteError):
             keyring.delete_password(SERVICE_NAME, UNOFFICIAL_METADATA_KEY)
-        except keyring.errors.PasswordDeleteError:
-            pass
 
+        if keyring.get_password(SERVICE_NAME, UNOFFICIAL_COOKIES_KEY) or keyring.get_password(
+            SERVICE_NAME, UNOFFICIAL_METADATA_KEY
+        ):
+            logger.error("Could not verify removal of unofficial cookies")
+            return False
         logger.info("Deleted unofficial cookies from keychain")
         return True
 
     except Exception as e:
-        logger.error("Failed to delete unofficial cookies", error=str(e))
+        logger.error("Failed to delete unofficial cookies", error_type=type(e).__name__)
         return False

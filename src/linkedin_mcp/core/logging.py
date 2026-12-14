@@ -10,16 +10,16 @@ from pathlib import Path
 from typing import Any
 
 import structlog
-from structlog.types import Processor
+from structlog.typing import EventDict, FilteringBoundLogger, Processor, WrappedLogger
 
 from linkedin_mcp.config.settings import LoggingSettings
 
 
 def add_app_context(
-    _logger: logging.Logger,
+    _logger: WrappedLogger,
     _method_name: str,
-    event_dict: dict[str, Any],
-) -> dict[str, Any]:
+    event_dict: EventDict,
+) -> EventDict:
     """Add application context to log entries."""
     event_dict["app"] = "linkedin-mcp"
     return event_dict
@@ -131,7 +131,7 @@ def suppress_noisy_loggers() -> None:
         logging.getLogger(logger_name).setLevel(logging.WARNING)
 
 
-def get_logger(name: str | None = None) -> structlog.BoundLogger:
+def get_logger(name: str | None = None) -> FilteringBoundLogger:
     """
     Get a structured logger instance.
 
@@ -141,7 +141,7 @@ def get_logger(name: str | None = None) -> structlog.BoundLogger:
     Returns:
         BoundLogger: Configured structlog logger
     """
-    logger = structlog.get_logger(name)
+    logger: FilteringBoundLogger = structlog.get_logger(name)
     return logger
 
 
@@ -190,7 +190,7 @@ def log_operation(
 
 # Convenience functions for common log patterns
 def log_api_call(
-    logger: structlog.BoundLogger,
+    logger: FilteringBoundLogger,
     method: str,
     endpoint: str,
     **kwargs: Any,
@@ -205,7 +205,7 @@ def log_api_call(
 
 
 def log_api_response(
-    logger: structlog.BoundLogger,
+    logger: FilteringBoundLogger,
     method: str,
     endpoint: str,
     status_code: int,
@@ -225,7 +225,7 @@ def log_api_response(
 
 
 def log_error(
-    logger: structlog.BoundLogger,
+    logger: FilteringBoundLogger,
     error: Exception,
     **kwargs: Any,
 ) -> None:

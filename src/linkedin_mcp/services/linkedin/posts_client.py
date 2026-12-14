@@ -13,11 +13,11 @@ Supports:
 - Multi-image posts
 """
 
-import json
 import time
 from enum import Enum
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
+from urllib.parse import quote
 
 import requests
 import structlog
@@ -99,15 +99,8 @@ def escape_little_text(text: str, preserve_hashtags: bool = True) -> str:
     result = result.replace("(", "\\(")
     result = result.replace(")", "\\)")
 
-    # Handle # - preserve hashtags if requested
-    if preserve_hashtags:
-        # Escape # only when NOT followed by a word character (not a hashtag)
-        # This preserves #hashtag but escapes standalone # or # followed by space
-        result = re.sub(r"#(?!\w)", r"\\#", result)
-    else:
-        result = result.replace("#", "\\#")
-
-    return result
+    # Preserve #hashtag but escape standalone # when hashtags are enabled.
+    return re.sub(r"#(?!\w)", r"\\#", result) if preserve_hashtags else result.replace("#", "\\#")
 
 
 class LinkedInPostsClient:
@@ -118,9 +111,9 @@ class LinkedInPostsClient:
     """
 
     API_BASE = "https://api.linkedin.com"
-    API_VERSION = "202411"  # LinkedIn API versioning
+    API_VERSION = "202611"
 
-    def __init__(self, access_token: str, member_urn: Optional[str] = None):
+    def __init__(self, access_token: str, member_urn: str | None = None):
         """
         Initialize the Posts API client.
 
@@ -172,7 +165,7 @@ class LinkedInPostsClient:
         self,
         text: str,
         visibility: PostVisibility = PostVisibility.PUBLIC,
-    ) -> Optional[dict[str, Any]]:
+    ) -> dict[str, Any] | None:
         """
         Create a text-only post.
 
@@ -245,8 +238,8 @@ class LinkedInPostsClient:
     def _initialize_upload(
         self,
         media_type: MediaType,
-        file_size: Optional[int] = None,
-    ) -> Optional[dict[str, Any]]:
+        file_size: int | None = None,
+    ) -> dict[str, Any] | None:
         """
         Initialize a media upload.
 
@@ -284,7 +277,8 @@ class LinkedInPostsClient:
             )
 
             if response.ok:
-                return response.json().get("value", {})
+                value = response.json().get("value")
+                return value if isinstance(value, dict) else None
             else:
                 logger.error(
                     "Failed to initialize upload",
@@ -328,7 +322,7 @@ class LinkedInPostsClient:
         content_type = content_types.get(suffix, "application/octet-stream")
 
         try:
-            with open(file_path, "rb") as f:
+            with file_path.open("rb") as f:
                 response = self._session.put(
                     upload_url,
                     headers={
@@ -355,7 +349,7 @@ class LinkedInPostsClient:
 
     def _upload_video_chunked(
         self,
-        upload_instructions: list[dict],
+        upload_instructions: list[dict[str, Any]],
         file_path: Path,
     ) -> list[str] | None:
         """
@@ -395,7 +389,7 @@ class LinkedInPostsClient:
         )
 
         try:
-            with open(file_path, "rb") as f:
+            with file_path.open("rb") as f:
                 for i, instruction in enumerate(upload_instructions):
                     first_byte = instruction.get("firstByte", 0)
                     last_byte = instruction.get("lastByte", file_size - 1)
@@ -555,9 +549,9 @@ class LinkedInPostsClient:
         self,
         text: str,
         image_path: Path,
-        alt_text: Optional[str] = None,
+        alt_text: str | None = None,
         visibility: PostVisibility = PostVisibility.PUBLIC,
-    ) -> Optional[dict[str, Any]]:
+    ) -> dict[str, Any] | None:
         """
         Create a post with an image.
 
@@ -646,7 +640,7 @@ class LinkedInPostsClient:
         options: list[str],
         duration_days: int = 7,
         visibility: PostVisibility = PostVisibility.PUBLIC,
-    ) -> Optional[dict[str, Any]]:
+    ) -> dict[str, Any] | None:
         """
         Create a poll post.
 
@@ -738,9 +732,9 @@ class LinkedInPostsClient:
         self,
         text: str,
         video_path: Path,
-        title: Optional[str] = None,
+        title: str | None = None,
         visibility: PostVisibility = PostVisibility.PUBLIC,
-    ) -> Optional[dict[str, Any]]:
+    ) -> dict[str, Any] | None:
         """
         Create a post with a video.
 
@@ -881,9 +875,9 @@ class LinkedInPostsClient:
         self,
         text: str,
         document_path: Path,
-        title: Optional[str] = None,
+        title: str | None = None,
         visibility: PostVisibility = PostVisibility.PUBLIC,
-    ) -> Optional[dict[str, Any]]:
+    ) -> dict[str, Any] | None:
         """
         Create a post with a document (PDF, PPTX, DOCX).
 
@@ -1017,7 +1011,7 @@ class LinkedInPostsClient:
         """
         try:
             # URL encode the URN
-            encoded_urn = requests.utils.quote(post_urn, safe="")
+            encoded_urn = quote(post_urn, safe="")
 
             response = self._session.delete(
                 f"{self.API_BASE}/rest/posts/{encoded_urn}",
@@ -1043,7 +1037,7 @@ class LinkedInPostsClient:
             logger.error("Error deleting post", error=str(e))
             return {"success": False, "error": str(e)}
 
-    def get_post(self, post_urn: str) -> Optional[dict[str, Any]]:
+    def get_post(self, post_urn: str) -> dict[str, Any] | None:
         """
         Get details of a post.
 
@@ -1054,7 +1048,7 @@ class LinkedInPostsClient:
             Post data if found, None otherwise
         """
         try:
-            encoded_urn = requests.utils.quote(post_urn, safe="")
+            encoded_urn = quote(post_urn, safe="")
 
             response = self._session.get(
                 f"{self.API_BASE}/rest/posts/{encoded_urn}",
@@ -1062,7 +1056,8 @@ class LinkedInPostsClient:
             )
 
             if response.ok:
-                return response.json()
+                post = response.json()
+                return post if isinstance(post, dict) else None
             else:
                 logger.error(
                     "Failed to get post",
@@ -1078,9 +1073,9 @@ class LinkedInPostsClient:
     def update_post(
         self,
         post_urn: str,
-        text: Optional[str] = None,
-        image_path: Optional[Path] = None,
-        alt_text: Optional[str] = None,
+        text: str | None = None,
+        image_path: Path | None = None,
+        alt_text: str | None = None,
     ) -> dict[str, Any]:
         """
         Update an existing post's text and/or image.
@@ -1105,7 +1100,7 @@ class LinkedInPostsClient:
                 }
 
             # Build the update payload
-            payload = {}
+            payload: dict[str, Any] = {}
 
             # Update text/commentary if provided
             if text is not None:
@@ -1146,7 +1141,7 @@ class LinkedInPostsClient:
                 }
 
             # URL encode the URN
-            encoded_urn = requests.utils.quote(post_urn, safe="")
+            encoded_urn = quote(post_urn, safe="")
 
             logger.info(
                 "Updating post",
@@ -1210,8 +1205,8 @@ class LinkedInPostsClient:
         self,
         post_urn: str,
         text: str,
-        parent_comment_urn: Optional[str] = None,
-        image_path: Optional[Path] = None,
+        parent_comment_urn: str | None = None,
+        image_path: Path | None = None,
     ) -> dict[str, Any]:
         """
         Create a comment on a post or reply to an existing comment.
@@ -1294,11 +1289,11 @@ class LinkedInPostsClient:
                 logger.info("Uploaded comment image", image_urn=image_urn)
 
             # Build the endpoint URL
-            encoded_urn = requests.utils.quote(social_action_urn, safe="")
+            encoded_urn = quote(social_action_urn, safe="")
             endpoint = f"{self.API_BASE}/rest/socialActions/{encoded_urn}/comments"
 
             # Build the request payload
-            payload = {
+            payload: dict[str, Any] = {
                 "actor": self.member_urn,
                 "object": social_action_urn,
                 "message": {
@@ -1416,7 +1411,7 @@ class LinkedInPostsClient:
         """
         Get comments on a post via the Official LinkedIn API.
 
-        Requires Community Management API access (w_member_social_feed scope).
+        Requires Community Management API access (r_member_social_feed scope).
 
         Args:
             post_urn: The URN of the post (e.g., "urn:li:share:123" or "urn:li:ugcPost:123")
@@ -1435,7 +1430,7 @@ class LinkedInPostsClient:
             social_action_urn = post_urn
 
             # Build the endpoint URL with pagination
-            encoded_urn = requests.utils.quote(social_action_urn, safe="")
+            encoded_urn = quote(social_action_urn, safe="")
             endpoint = f"{self.API_BASE}/rest/socialActions/{encoded_urn}/comments"
 
             params = {
@@ -1454,11 +1449,14 @@ class LinkedInPostsClient:
                 endpoint,
                 headers=self._get_headers(),
                 params=params,
+                timeout=15,
             )
 
             if response.status_code == 200:
                 data = response.json()
-                elements = data.get("elements", [])
+                elements = data.get("elements")
+                if not isinstance(elements, list) or data.get("error"):
+                    return {"success": False, "error": "Invalid comments response", "comments": []}
 
                 # Normalize comments for easier consumption
                 comments = []
@@ -1478,12 +1476,11 @@ class LinkedInPostsClient:
                     comment_id = element.get("id") or element.get("$URN", "")
                     # Use the full commentUrn for replies - format: urn:li:comment:(urn:li:activity:XXX,YYY)
                     comment_urn = element.get("commentUrn", "")
-                    if not comment_urn:
-                        # Fallback to constructing a simple URN (won't work for nested replies)
-                        comment_urn = f"urn:li:comment:{comment_id}" if comment_id else ""
+                    if not comment_urn and comment_id and str(element.get("object")).startswith("urn:li:activity:"):
+                        comment_urn = f"urn:li:comment:({element['object']},{comment_id})"
 
                     # Extract message text
-                    message = element.get("message", {})
+                    message = element.get("message") or {}
                     text = message.get("text", "") if isinstance(message, dict) else str(message)
 
                     # Extract parent comment if this is a reply
@@ -1496,9 +1493,9 @@ class LinkedInPostsClient:
                         "actor_name": actor_name,
                         "text": text,
                         "parent_comment": parent_comment,
-                        "created_at": element.get("createdAt") or element.get("created", {}).get("time"),
+                        "created_at": element.get("createdAt") or (element.get("created") or {}).get("time"),
                         "content": element.get("content", []),
-                        "_raw": element,  # Include raw data for debugging
+                        "reply_count": (element.get("commentsSummary") or {}).get("totalFirstLevelComments"),
                     }
                     comments.append(comment)
 
@@ -1515,54 +1512,23 @@ class LinkedInPostsClient:
                     "total": data.get("paging", {}).get("total", len(comments)),
                 }
 
-            elif response.status_code == 403:
-                error_text = response.text[:500]
-                if "PERMISSION" in error_text.upper() or "partnerApiSocialActions" in error_text:
-                    logger.warning(
-                        "Comments retrieval requires Community Management API",
-                        status=response.status_code,
-                    )
-                    return {
-                        "success": False,
-                        "error": "Fetching comments requires the 'Community Management API' product.",
-                        "details": "Request access in LinkedIn Developer Portal → Products → Community Management API",
-                        "status_code": 403,
-                        "comments": [],
-                    }
+            if response.status_code == 403:
                 return {
                     "success": False,
-                    "error": error_text,
+                    "error": "Check Community Management API access and the read permissions for this post.",
                     "status_code": 403,
                     "comments": [],
                 }
-
-            elif response.status_code == 404:
-                logger.warning("Post not found or no comments", post_urn=post_urn)
-                return {
-                    "success": True,
-                    "comments": [],
-                    "paging": {"start": start, "count": 0},
-                    "total": 0,
-                    "message": "Post not found or has no comments",
-                }
-
-            else:
-                error_text = response.text[:500]
-                logger.error(
-                    "Failed to fetch comments",
-                    status=response.status_code,
-                    error=error_text,
-                )
-                return {
-                    "success": False,
-                    "error": error_text,
-                    "status_code": response.status_code,
-                    "comments": [],
-                }
+            return {
+                "success": False,
+                "error": f"Could not read comments (HTTP {response.status_code}). Check the post URN and access.",
+                "status_code": response.status_code,
+                "comments": [],
+            }
 
         except Exception as e:
-            logger.error("Error fetching comments", error=str(e), post_urn=post_urn)
-            return {"success": False, "error": str(e), "comments": []}
+            logger.error("Error fetching comments", error_type=type(e).__name__)
+            return {"success": False, "error": "Could not read LinkedIn comments.", "comments": []}
 
     def delete_comment(
         self,
@@ -1599,7 +1565,7 @@ class LinkedInPostsClient:
                     pass
 
             # Build the endpoint URL
-            encoded_urn = requests.utils.quote(social_action_urn, safe="")
+            encoded_urn = quote(social_action_urn, safe="")
             endpoint = f"{self.API_BASE}/rest/socialActions/{encoded_urn}/comments/{comment_id}"
 
             logger.info(
@@ -1711,7 +1677,7 @@ class LinkedInPostsClient:
             root_urn = target_urn
 
             # Build the endpoint - actor parameter is URL-encoded member URN
-            encoded_actor = requests.utils.quote(self.member_urn, safe="")
+            encoded_actor = quote(self.member_urn, safe="")
             endpoint = f"{self.API_BASE}/rest/reactions?actor={encoded_actor}"
 
             # Build payload
@@ -1830,8 +1796,8 @@ class LinkedInPostsClient:
             # Build the reaction key for deletion
             # LinkedIn REST API uses compound keys with special encoding
             # Format: (actor:{encoded_actor},entity:{encoded_entity})
-            encoded_actor = requests.utils.quote(self.member_urn, safe="")
-            encoded_entity = requests.utils.quote(root_urn, safe="")
+            encoded_actor = quote(self.member_urn, safe="")
+            encoded_entity = quote(root_urn, safe="")
 
             # Use the compound key format for REST API
             compound_key = f"(actor:{encoded_actor},entity:{encoded_entity})"

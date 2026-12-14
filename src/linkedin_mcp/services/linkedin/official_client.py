@@ -5,14 +5,16 @@ This client uses LinkedIn's official API with proper OAuth authentication,
 providing reliable access to user profile data without the challenges
 of the unofficial Voyager API.
 """
+
 import json
+import secrets
 import time
 import webbrowser
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import Any, Optional
+from socket import socket
+from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
-import threading
 
 import requests
 import structlog
@@ -20,206 +22,55 @@ import structlog
 logger = structlog.get_logger()
 
 
-class OAuthCallbackHandler(BaseHTTPRequestHandler):
-    """Handle OAuth callback from LinkedIn."""
+class OAuthCallbackServer(HTTPServer):
+    """A one-time callback listener for the local OAuth flow."""
 
-    def log_message(self, format, *args):
-        """Suppress default logging."""
+    auth_code: str | None = None
+    denied = False
+    state: str
+    callback_path: str
+
+    def get_request(self) -> tuple[socket, Any]:
+        # A browser can preconnect without immediately issuing a GET.
+        conn, address = super().get_request()
+        conn.settimeout(min(5, self.timeout or 5))
+        return conn, address
+
+
+class OAuthCallbackHandler(BaseHTTPRequestHandler):
+    """Do not echo query parameters or log the authorization code."""
+
+    server: OAuthCallbackServer
+
+    def log_message(self, format: str, *args: Any) -> None:
         pass
 
-    def do_GET(self):
-        """Handle the OAuth callback GET request."""
+    def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler hook
         parsed = urlparse(self.path)
-        query_params = parse_qs(parsed.query)
+        params = parse_qs(parsed.query)
+        if parsed.path != self.server.callback_path:
+            self.send_error(404)
+            return
+        if params.get("state") != [self.server.state]:
+            self.send_error(400, "Invalid authorization state")
+            return
 
-        if 'code' in query_params:
-            self.server.auth_code = query_params['code'][0]
-            self.server.auth_state = query_params.get('state', [None])[0]
-
-            self.send_response(200)
-            self.send_header('Content-type', 'text/html')
-            self.end_headers()
-
-            success_html = """
-            <!DOCTYPE html>
-            <html>
-            <head>
-                <meta charset="UTF-8">
-                <title>LinkedIn Authorization</title>
-                <style>
-                    body {
-                        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, sans-serif;
-                        text-align: center;
-                        padding: 60px 20px;
-                        background: linear-gradient(135deg, #f5f7fa 0%, #e4e8ec 100%);
-                        min-height: 100vh;
-                        margin: 0;
-                        box-sizing: border-box;
-                    }
-                    .container {
-                        background: white;
-                        border-radius: 12px;
-                        padding: 40px;
-                        max-width: 480px;
-                        margin: 0 auto;
-                        box-shadow: 0 4px 20px rgba(0,0,0,0.1);
-                    }
-                    .checkmark {
-                        width: 64px;
-                        height: 64px;
-                        background: #0a66c2;
-                        border-radius: 50%;
-                        display: flex;
-                        align-items: center;
-                        justify-content: center;
-                        margin: 0 auto 24px;
-                    }
-                    .checkmark svg {
-                        width: 32px;
-                        height: 32px;
-                        fill: white;
-                    }
-                    h1 {
-                        color: #0a66c2;
-                        font-size: 24px;
-                        font-weight: 600;
-                        margin: 0 0 12px;
-                    }
-                    p {
-                        color: #666;
-                        font-size: 16px;
-                        margin: 0;
-                    }
-                    .scopes {
-                        margin-top: 24px;
-                        padding-top: 24px;
-                        border-top: 1px solid #e0e0e0;
-                        text-align: left;
-                    }
-                    .scopes h3 {
-                        font-size: 14px;
-                        color: #333;
-                        margin: 0 0 12px;
-                        font-weight: 600;
-                    }
-                    .scope-item {
-                        display: flex;
-                        align-items: center;
-                        padding: 8px 0;
-                        font-size: 13px;
-                        color: #555;
-                    }
-                    .scope-item svg {
-                        width: 16px;
-                        height: 16px;
-                        fill: #0a66c2;
-                        margin-right: 10px;
-                        flex-shrink: 0;
-                    }
-                </style>
-            </head>
-            <body>
-                <div class="container">
-                    <div class="checkmark">
-                        <svg viewBox="0 0 24 24"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg>
-                    </div>
-                    <h1>Authorization Successful</h1>
-                    <p>You can close this window and return to Claude.</p>
-                    <div class="scopes">
-                        <h3>Permissions Granted:</h3>
-                        <div class="scope-item">
-                            <svg viewBox="0 0 24 24"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg>
-                            <span><strong>openid</strong> — OpenID Connect authentication</span>
-                        </div>
-                        <div class="scope-item">
-                            <svg viewBox="0 0 24 24"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg>
-                            <span><strong>profile</strong> — Basic profile information</span>
-                        </div>
-                        <div class="scope-item">
-                            <svg viewBox="0 0 24 24"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg>
-                            <span><strong>email</strong> — Email address</span>
-                        </div>
-                        <div class="scope-item">
-                            <svg viewBox="0 0 24 24"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg>
-                            <span><strong>w_member_social</strong> — Create and manage posts</span>
-                        </div>
-                    </div>
-                </div>
-            </body>
-            </html>
-            """
-            self.wfile.write(success_html.encode())
-        elif 'error' in query_params:
-            self.server.auth_error = query_params.get('error_description', query_params['error'])[0]
-
+        if "error" in params:
+            self.server.denied = True
             self.send_response(400)
-            self.send_header('Content-type', 'text/html')
-            self.end_headers()
-
-            error_html = f"""
-            <!DOCTYPE html>
-            <html>
-            <head>
-                <meta charset="UTF-8">
-                <title>LinkedIn Authorization Failed</title>
-                <style>
-                    body {{
-                        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, sans-serif;
-                        text-align: center;
-                        padding: 60px 20px;
-                        background: linear-gradient(135deg, #f5f7fa 0%, #e4e8ec 100%);
-                        min-height: 100vh;
-                        margin: 0;
-                        box-sizing: border-box;
-                    }}
-                    .container {{
-                        background: white;
-                        border-radius: 12px;
-                        padding: 40px;
-                        max-width: 480px;
-                        margin: 0 auto;
-                        box-shadow: 0 4px 20px rgba(0,0,0,0.1);
-                    }}
-                    .error-icon {{
-                        width: 64px;
-                        height: 64px;
-                        background: #dc3545;
-                        border-radius: 50%;
-                        display: flex;
-                        align-items: center;
-                        justify-content: center;
-                        margin: 0 auto 24px;
-                    }}
-                    .error-icon svg {{
-                        width: 32px;
-                        height: 32px;
-                        fill: white;
-                    }}
-                    h1 {{
-                        color: #dc3545;
-                        font-size: 24px;
-                        font-weight: 600;
-                        margin: 0 0 12px;
-                    }}
-                    p {{
-                        color: #666;
-                        font-size: 16px;
-                        margin: 0;
-                    }}
-                </style>
-            </head>
-            <body>
-                <div class="container">
-                    <div class="error-icon">
-                        <svg viewBox="0 0 24 24"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
-                    </div>
-                    <h1>Authorization Failed</h1>
-                    <p>{self.server.auth_error}</p>
-                </div>
-            </body>
-            </html>
-            """
-            self.wfile.write(error_html.encode())
+            message = b"Authorization failed. Return to the terminal."
+        elif len(params.get("code", [])) == 1:
+            self.server.auth_code = params["code"][0]
+            self.send_response(200)
+            message = b"Authorization received. Return to the terminal to confirm sign-in."
+        else:
+            self.send_error(400)
+            return
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers()
+        self.wfile.write(message)
 
 
 class LinkedInOfficialClient:
@@ -250,8 +101,8 @@ class LinkedInOfficialClient:
         client_id: str,
         client_secret: str,
         redirect_uri: str = "http://localhost:8765/callback",
-        token_path: Optional[Path] = None,
-        scopes: Optional[list[str]] = None,
+        token_path: Path | None = None,
+        scopes: list[str] | None = None,
     ):
         """
         Initialize the LinkedIn Official API client.
@@ -260,17 +111,17 @@ class LinkedInOfficialClient:
             client_id: LinkedIn app client ID
             client_secret: LinkedIn app client secret
             redirect_uri: OAuth callback URL (must be registered in LinkedIn Developer Portal)
-            token_path: Path to store OAuth tokens
+            token_path: Optional legacy token file to read. New tokens stay in memory.
             scopes: OAuth scopes to request (defaults to openid, profile, email)
         """
         self.client_id = client_id
         self.client_secret = client_secret
         self.redirect_uri = redirect_uri
-        self.token_path = token_path or Path("data/oauth_token.json")
-        self.scopes = scopes or self.DEFAULT_SCOPES
+        self.token_path = token_path
+        self.scopes = list(self.DEFAULT_SCOPES if scopes is None else scopes)
 
-        self._access_token: Optional[str] = None
-        self._token_expires_at: Optional[int] = None
+        self._access_token: str | None = None
+        self._token_expires_at: int | None = None
         self._session = requests.Session()
 
         # Load existing token if available
@@ -278,45 +129,36 @@ class LinkedInOfficialClient:
 
     def _load_token(self) -> bool:
         """Load token from file if it exists and is valid."""
-        if not self.token_path.exists():
+        if self.token_path is None or not self.token_path.is_file():
             return False
 
         try:
-            with open(self.token_path) as f:
+            with self.token_path.open() as f:
                 data = json.load(f)
 
             expires_at = data.get("expires_at", 0)
-            if expires_at > time.time() + 300:  # 5 minute buffer
+            if expires_at > time.time():
                 self._access_token = data["access_token"]
                 self._token_expires_at = expires_at
+                if isinstance(data.get("scopes"), list):
+                    self.scopes = data["scopes"]
                 logger.info("Loaded existing OAuth token", expires_in=int(expires_at - time.time()))
                 return True
             else:
-                logger.info("OAuth token expired or expiring soon")
+                logger.info("OAuth token expired")
                 return False
-        except (json.JSONDecodeError, KeyError, OSError) as e:
-            logger.warning("Failed to load OAuth token", error=str(e))
+        except (ValueError, TypeError, AttributeError, KeyError, OSError):
+            logger.warning("Failed to load legacy OAuth token")
             return False
-
-    def _save_token(self, token_data: dict) -> None:
-        """Save token to file."""
-        self.token_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.token_path, "w") as f:
-            json.dump(token_data, f, indent=2)
-        logger.info("Saved OAuth token", path=str(self.token_path))
 
     @property
     def is_authenticated(self) -> bool:
         """Check if we have a valid access token."""
         if not self._access_token:
             return False
-        if self._token_expires_at and self._token_expires_at <= time.time():
-            return False
-        return True
+        return self._token_expires_at is None or self._token_expires_at > time.time()
 
-    def get_authorization_url(
-        self, state: Optional[str] = None, force_consent: bool = False
-    ) -> str:
+    def get_authorization_url(self, state: str | None = None, force_consent: bool = False) -> str:
         """
         Generate the OAuth authorization URL.
 
@@ -328,7 +170,6 @@ class LinkedInOfficialClient:
         Returns:
             Authorization URL to redirect the user to
         """
-        import secrets
         state = state or secrets.token_urlsafe(16)
 
         params = {
@@ -346,9 +187,7 @@ class LinkedInOfficialClient:
 
         return f"{self.AUTH_URL}?{urlencode(params)}"
 
-    def authenticate_interactive(
-        self, timeout: int = 120, force_consent: bool = False
-    ) -> bool:
+    def authenticate_interactive(self, timeout: int = 120, force_consent: bool = False) -> bool:
         """
         Start interactive OAuth flow with local callback server.
 
@@ -363,60 +202,40 @@ class LinkedInOfficialClient:
         Returns:
             True if authentication was successful
         """
-        import secrets
-        state = secrets.token_urlsafe(16)
-
-        # Parse the redirect URI to get host and port
         parsed = urlparse(self.redirect_uri)
-        host = parsed.hostname or "localhost"
-        port = parsed.port or 8765
-
-        # Create callback server
-        server = HTTPServer((host, port), OAuthCallbackHandler)
-        server.auth_code = None
-        server.auth_state = None
-        server.auth_error = None
-        server.timeout = timeout
-
-        # Generate auth URL and open browser
-        auth_url = self.get_authorization_url(state, force_consent=force_consent)
-        logger.info("Opening browser for LinkedIn authentication...")
-        webbrowser.open(auth_url)
-
-        # Wait for callback
-        logger.info(f"Waiting for OAuth callback on {self.redirect_uri}...")
-
-        def handle_timeout():
-            time.sleep(timeout)
-            server.shutdown()
-
-        timeout_thread = threading.Thread(target=handle_timeout, daemon=True)
-        timeout_thread.start()
+        host = parsed.hostname
+        if host not in {"localhost", "127.0.0.1"} or parsed.scheme != "http" or timeout <= 0:
+            logger.error("Interactive OAuth needs a loopback callback and positive timeout")
+            return False
 
         try:
-            while server.auth_code is None and server.auth_error is None:
-                server.handle_request()
-        except Exception as e:
-            logger.error("OAuth callback error", error=str(e))
+            with OAuthCallbackServer((host, parsed.port or 8765), OAuthCallbackHandler) as server:
+                server.state = secrets.token_urlsafe(32)
+                server.callback_path = parsed.path or "/"
+                url = self.get_authorization_url(server.state, force_consent=force_consent)
+                if not webbrowser.open(url):
+                    logger.error("Unable to open the browser for LinkedIn authentication")
+                    return False
+
+                deadline = time.monotonic() + timeout
+                while not server.auth_code and not server.denied:
+                    server.timeout = deadline - time.monotonic()
+                    if server.timeout <= 0:
+                        logger.error("OAuth authentication timed out")
+                        return False
+                    server.handle_request()
+
+                if server.denied:
+                    logger.error(
+                        "LinkedIn declined authorization. Check your app's approved scopes."
+                    )
+                    return False
+                code = server.auth_code
+        except (OSError, ValueError, webbrowser.Error) as exc:
+            logger.error("OAuth callback failed", error_type=type(exc).__name__)
             return False
-        finally:
-            server.server_close()
 
-        if server.auth_error:
-            logger.error("OAuth authentication failed", error=server.auth_error)
-            return False
-
-        if server.auth_code:
-            # Verify state
-            if server.auth_state != state:
-                logger.error("OAuth state mismatch - possible CSRF attack")
-                return False
-
-            # Exchange code for token
-            return self.exchange_code(server.auth_code)
-
-        logger.error("OAuth authentication timed out")
-        return False
+        return code is not None and self.exchange_code(code)
 
     def exchange_code(self, code: str) -> bool:
         """
@@ -439,32 +258,30 @@ class LinkedInOfficialClient:
                     "client_secret": self.client_secret,
                 },
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
+                timeout=15,
+                allow_redirects=False,
             )
 
-            if not response.ok:
-                logger.error("Token exchange failed", status=response.status_code, body=response.text)
+            if response.status_code != 200:
+                logger.error("Token exchange failed", status=response.status_code)
                 return False
 
             data = response.json()
-            self._access_token = data["access_token"]
-            expires_in = data.get("expires_in", 5184000)  # Default 60 days
+            access_token = data["access_token"]
+            expires_in = int(data.get("expires_in", 5184000))
+            if not isinstance(access_token, str) or not access_token or expires_in <= 0:
+                return False
+            if "scope" in data:
+                self.scopes = data["scope"].replace(",", " ").split()
+
+            # Only the CLI persists new tokens, in the system keychain.
+            self._access_token = access_token
             self._token_expires_at = int(time.time() + expires_in)
-
-            # Save token
-            token_data = {
-                "access_token": self._access_token,
-                "token_type": data.get("token_type", "Bearer"),
-                "expires_at": self._token_expires_at,
-                "scopes": self.scopes,
-                "created_at": int(time.time()),
-            }
-            self._save_token(token_data)
-
             logger.info("OAuth authentication successful", expires_in=expires_in)
             return True
 
         except Exception as e:
-            logger.error("Token exchange error", error=str(e))
+            logger.error("Token exchange error", error_type=type(e).__name__)
             return False
 
     def _get_headers(self) -> dict[str, str]:
@@ -479,9 +296,9 @@ class LinkedInOfficialClient:
         self,
         method: str,
         endpoint: str,
-        params: Optional[dict] = None,
-        data: Optional[dict] = None,
-    ) -> Optional[dict]:
+        params: dict[str, Any] | None = None,
+        data: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
         """
         Make an API request to LinkedIn.
 
@@ -507,26 +324,27 @@ class LinkedInOfficialClient:
                 headers=self._get_headers(),
                 params=params,
                 json=data,
+                timeout=15,
             )
 
             if response.ok:
-                return response.json() if response.text else {}
+                payload = response.json() if response.text else {}
+                return payload if isinstance(payload, dict) else None
             else:
                 logger.error(
                     "API request failed",
                     endpoint=endpoint,
                     status=response.status_code,
-                    error=response.text[:500],
                 )
                 return None
 
         except Exception as e:
-            logger.error("API request error", endpoint=endpoint, error=str(e))
+            logger.error("API request error", error_type=type(e).__name__)
             return None
 
     # ==================== API Methods ====================
 
-    def get_user_info(self) -> Optional[dict[str, Any]]:
+    def get_user_info(self) -> dict[str, Any] | None:
         """
         Get the authenticated user's profile information.
 
@@ -549,18 +367,20 @@ class LinkedInOfficialClient:
             response = self._session.get(
                 f"{self.API_BASE}/userinfo",
                 headers=self._get_headers(),
+                timeout=15,
             )
 
             if response.ok:
-                return response.json()
+                payload = response.json()
+                return payload if isinstance(payload, dict) else None
             else:
                 logger.error("Failed to get user info", status=response.status_code)
                 return None
         except Exception as e:
-            logger.error("Error getting user info", error=str(e))
+            logger.error("Error getting user info", error_type=type(e).__name__)
             return None
 
-    def get_my_profile(self) -> Optional[dict[str, Any]]:
+    def get_my_profile(self) -> dict[str, Any] | None:
         """
         Get the authenticated user's profile in a format compatible with the MCP tools.
 
@@ -603,7 +423,9 @@ class LinkedInOfficialClient:
             "client_type": "official",
             "authenticated": self.is_authenticated,
             "token_expires_at": self._token_expires_at,
-            "token_valid_for": int(self._token_expires_at - time.time()) if self._token_expires_at else 0,
+            "token_valid_for": int(self._token_expires_at - time.time())
+            if self._token_expires_at
+            else 0,
             "scopes": self.scopes,
             "api_base": self.API_BASE,
             "available_features": [

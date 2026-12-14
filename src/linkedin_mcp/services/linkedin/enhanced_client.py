@@ -9,7 +9,8 @@ import asyncio
 import json
 import random
 import time
-from typing import Any
+from contextlib import suppress
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urljoin
 
 from linkedin_mcp.core.exceptions import (
@@ -18,6 +19,9 @@ from linkedin_mcp.core.exceptions import (
     LinkedInRateLimitError,
 )
 from linkedin_mcp.core.logging import get_logger
+
+if TYPE_CHECKING:
+    import requests
 
 logger = get_logger(__name__)
 
@@ -94,7 +98,7 @@ class EnhancedLinkedInSession:
         """
         self._cookies = cookies or {}
         self._use_curl_cffi = use_curl_cffi and CURL_CFFI_AVAILABLE
-        self._session = None
+        self._session: cffi_requests.Session[cffi_requests.Response] | requests.Session | None = None
         self._last_request_time = 0.0
         self._min_request_interval = 1.0  # Minimum seconds between requests
 
@@ -225,15 +229,16 @@ class EnhancedLinkedInSession:
         Returns:
             JSON response data
         """
-        if not self._session:
+        session = self._session
+        if not session:
             raise LinkedInAPIError("Session not initialized")
 
         url = urljoin(LINKEDIN_API_BASE, endpoint)
 
         await self._add_human_delay()
 
-        def make_request():
-            return self._session.get(url, params=params)
+        def make_request() -> "cffi_requests.Response | requests.Response":
+            return session.get(url, params=params)
 
         try:
             response = await asyncio.get_event_loop().run_in_executor(
@@ -244,7 +249,8 @@ class EnhancedLinkedInSession:
             self._validate_response(response, url)
 
             try:
-                return response.json()
+                payload: dict[str, Any] = response.json()
+                return payload
             except json.JSONDecodeError as e:
                 # Empty or invalid JSON is often a sign of blocking
                 raise LinkedInAPIError(
@@ -255,7 +261,7 @@ class EnhancedLinkedInSession:
                         "suggestion": "Try refreshing session cookies",
                     },
                     cause=e,
-                )
+                ) from e
 
         except (LinkedInAPIError, LinkedInAuthError, LinkedInRateLimitError):
             raise
@@ -271,13 +277,13 @@ class EnhancedLinkedInSession:
                         "suggestion": "Re-authenticate: linkedin-mcp-auth extract-cookies",
                     },
                     cause=e,
-                )
+                ) from e
 
             raise LinkedInAPIError(
                 f"Request failed: {e}",
                 details={"url": url},
                 cause=e,
-            )
+            ) from e
 
     async def post(
         self,
@@ -296,17 +302,18 @@ class EnhancedLinkedInSession:
         Returns:
             JSON response data
         """
-        if not self._session:
+        session = self._session
+        if not session:
             raise LinkedInAPIError("Session not initialized")
 
         url = urljoin(LINKEDIN_API_BASE, endpoint)
 
         await self._add_human_delay()
 
-        def make_request():
+        def make_request() -> "cffi_requests.Response | requests.Response":
             if json_data:
-                return self._session.post(url, json=json_data)
-            return self._session.post(url, data=data)
+                return session.post(url, json=json_data)
+            return session.post(url, data=data)
 
         try:
             response = await asyncio.get_event_loop().run_in_executor(
@@ -317,7 +324,8 @@ class EnhancedLinkedInSession:
             self._validate_response(response, url)
 
             try:
-                return response.json()
+                payload: dict[str, Any] = response.json()
+                return payload
             except json.JSONDecodeError:
                 # Some POST endpoints return empty success
                 if response.status_code in (200, 201, 204):
@@ -331,15 +339,13 @@ class EnhancedLinkedInSession:
                 f"POST request failed: {e}",
                 details={"url": url},
                 cause=e,
-            )
+            ) from e
 
     async def close(self) -> None:
         """Close the session."""
         if self._session:
-            try:
+            with suppress(Exception):
                 self._session.close()
-            except Exception:
-                pass
             self._session = None
         logger.info("Enhanced LinkedIn session closed")
 
@@ -413,7 +419,7 @@ class EnhancedLinkedInClient:
         logger.info("Enhanced client: Fetching profile", public_id=public_id)
 
         # LinkedIn uses this endpoint for profile data
-        endpoint = f"identity/dash/profiles"
+        endpoint = "identity/dash/profiles"
         params = {
             "q": "memberIdentity",
             "memberIdentity": public_id,
@@ -487,7 +493,7 @@ class EnhancedLinkedInClient:
         # Extract people from search results
         return self._extract_search_results(result)
 
-    def _extract_search_results(self, data: dict) -> list[dict[str, Any]]:
+    def _extract_search_results(self, data: dict[str, Any]) -> list[dict[str, Any]]:
         """Extract people from search response."""
         results = []
 
@@ -524,7 +530,7 @@ class EnhancedLinkedInClient:
     # Feed Methods
     # =========================================================================
 
-    async def get_feed(self, limit: int = 10) -> list[dict[str, Any]]:
+    async def get_feed(self, limit: int = 10) -> dict[str, Any]:
         """
         Get the user's LinkedIn feed.
 
@@ -532,7 +538,7 @@ class EnhancedLinkedInClient:
             limit: Maximum posts to return
 
         Returns:
-            List of feed posts
+            Raw feed response
         """
         logger.info("Enhanced client: Fetching feed", limit=limit)
 
@@ -549,7 +555,7 @@ class EnhancedLinkedInClient:
         self,
         public_id: str,
         limit: int = 10,
-    ) -> list[dict[str, Any]]:
+    ) -> dict[str, Any]:
         """Get posts from a specific profile."""
         logger.info(
             "Enhanced client: Fetching profile posts",
@@ -570,7 +576,7 @@ class EnhancedLinkedInClient:
     # Connection Methods
     # =========================================================================
 
-    async def get_connections(self, limit: int = 50) -> list[dict[str, Any]]:
+    async def get_connections(self, limit: int = 50) -> dict[str, Any]:
         """Get user's connections."""
         logger.info("Enhanced client: Fetching connections", limit=limit)
 

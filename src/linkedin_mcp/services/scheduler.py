@@ -520,7 +520,7 @@ class ContentSuggestionEngine:
 
         # Extract keywords from content
         words = re.findall(r"\b[a-z]{4,}\b", content.lower())
-        word_freq = {}
+        word_freq: dict[str, int] = {}
         for word in words:
             word_freq[word] = word_freq.get(word, 0) + 1
 

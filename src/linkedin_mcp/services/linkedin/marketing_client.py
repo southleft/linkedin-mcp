@@ -9,8 +9,6 @@ Provides access to LinkedIn's official Marketing API including:
 Requires Community Management API approval from LinkedIn Developer Portal.
 """
 
-import time
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -250,7 +248,9 @@ class LinkedInMarketingClient:
 
             if response.status_code == 200:
                 data = response.json()
-                count = data.get("firstDegreeSize", 0)
+                count = data.get("firstDegreeSize")
+                if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+                    return None
                 logger.info("Follower count retrieved", org_id=organization_id, count=count)
                 return count
             else:
@@ -269,7 +269,7 @@ class LinkedInMarketingClient:
     # Helper Methods
     # =========================================================================
 
-    def _normalize_organization(self, data: dict) -> dict[str, Any]:
+    def _normalize_organization(self, data: dict[str, Any]) -> dict[str, Any]:
         """
         Normalize organization data to a consistent format.
 
@@ -297,7 +297,7 @@ class LinkedInMarketingClient:
             "source": "marketing_api",
         }
 
-    def _extract_headquarters(self, data: dict) -> dict[str, Any] | None:
+    def _extract_headquarters(self, data: dict[str, Any]) -> dict[str, Any] | None:
         """Extract headquarters location from organization data."""
         locations = data.get("locations", [])
         if not locations:
@@ -326,26 +326,22 @@ class LinkedInMarketingClient:
 
         return None
 
-    def _extract_logo_url(self, data: dict) -> str | None:
+    def _extract_logo_url(self, data: dict[str, Any]) -> str | None:
         """Extract logo URL from organization data."""
         logo_v2 = data.get("logoV2")
-        if not logo_v2:
+        if not isinstance(logo_v2, dict):
             return None
 
-        # Try to get the original/cropped square logo
-        if "original~" in logo_v2:
-            elements = logo_v2.get("original~", {}).get("elements", [])
-            if elements:
-                # Get the largest image
-                largest = max(elements, key=lambda x: x.get("data", {}).get("width", 0))
-                return largest.get("identifiers", [{}])[0].get("identifier")
-
-        if "cropped~" in logo_v2:
-            elements = logo_v2.get("cropped~", {}).get("elements", [])
-            if elements:
-                largest = max(elements, key=lambda x: x.get("data", {}).get("width", 0))
-                return largest.get("identifiers", [{}])[0].get("identifier")
-
+        for variant in ("original~", "cropped~"):
+            image = logo_v2.get(variant)
+            if not isinstance(image, dict) or not image.get("elements"):
+                continue
+            largest = max(image["elements"], key=lambda x: x.get("data", {}).get("width", 0))
+            identifiers = largest.get("identifiers")
+            if isinstance(identifiers, list) and identifiers and isinstance(identifiers[0], dict):
+                identifier = identifiers[0].get("identifier")
+                if isinstance(identifier, str):
+                    return identifier
         return None
 
     # =========================================================================

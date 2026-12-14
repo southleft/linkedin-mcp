@@ -11,6 +11,8 @@ from typing import Literal
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from linkedin_mcp import __version__
+
 
 def _get_project_root() -> Path:
     """Get the project root directory (where pyproject.toml lives)."""
@@ -28,8 +30,16 @@ def _get_project_root() -> Path:
 PROJECT_ROOT = _get_project_root()
 
 
-class LinkedInSettings(BaseSettings):
+class EnvSettings(BaseSettings):
+    """Read each section from the same .env even when launched outside the checkout."""
+
+    model_config = SettingsConfigDict(env_file=PROJECT_ROOT / ".env", extra="ignore")
+
+
+class LinkedInSettings(EnvSettings):
     """LinkedIn API credentials and settings."""
+
+    profile_id: str | None = Field(default=None, description="Your public LinkedIn profile slug")
 
     # Unofficial API credentials (tomquirk/linkedin-api)
     email: str | None = Field(default=None, description="LinkedIn account email")
@@ -53,10 +63,10 @@ class LinkedInSettings(BaseSettings):
         description="OAuth callback URL (must match Developer Portal)",
     )
 
-    model_config = SettingsConfigDict(env_prefix="LINKEDIN_", env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(env_prefix="LINKEDIN_")
 
 
-class DatabaseSettings(BaseSettings):
+class DatabaseSettings(EnvSettings):
     """Database configuration."""
 
     url: str | None = Field(
@@ -87,11 +97,11 @@ class DatabaseSettings(BaseSettings):
         return v
 
 
-class ServerSettings(BaseSettings):
+class ServerSettings(EnvSettings):
     """MCP Server configuration."""
 
     name: str = Field(default="LinkedIn Intelligence MCP")
-    version: str = Field(default="0.1.0")
+    version: str = Field(default=__version__)
     transport: Literal["stdio", "streamable-http", "sse"] = Field(default="stdio")
     host: str = Field(default="127.0.0.1")
     port: int = Field(default=8000, ge=1024, le=65535)
@@ -99,7 +109,7 @@ class ServerSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="MCP_")
 
 
-class SchedulerSettings(BaseSettings):
+class SchedulerSettings(EnvSettings):
     """APScheduler configuration."""
 
     enabled: bool = Field(default=True)
@@ -111,7 +121,7 @@ class SchedulerSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="SCHEDULER_")
 
 
-class BrowserSettings(BaseSettings):
+class BrowserSettings(EnvSettings):
     """Playwright browser automation configuration."""
 
     headless: bool = Field(default=True)
@@ -131,7 +141,7 @@ class BrowserSettings(BaseSettings):
         return self
 
 
-class LoggingSettings(BaseSettings):
+class LoggingSettings(EnvSettings):
     """Logging configuration."""
 
     level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = Field(default="INFO")
@@ -141,7 +151,7 @@ class LoggingSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="LOG_")
 
 
-class RateLimitSettings(BaseSettings):
+class RateLimitSettings(EnvSettings):
     """Rate limiting configuration."""
 
     requests_per_minute: int = Field(default=30, ge=1, le=100)
@@ -150,7 +160,7 @@ class RateLimitSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="RATE_LIMIT_")
 
 
-class FeatureFlags(BaseSettings):
+class FeatureFlags(EnvSettings):
     """Feature flags for optional functionality."""
 
     browser_fallback: bool = Field(default=True)
@@ -178,7 +188,7 @@ class FeatureFlags(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="FEATURE_")
 
 
-class ThirdPartyAPISettings(BaseSettings):
+class ThirdPartyAPISettings(EnvSettings):
     """Third-party API configurations for LinkedIn data enrichment."""
 
     # RapidAPI - Fresh LinkedIn Profile Data
@@ -203,10 +213,10 @@ class ThirdPartyAPISettings(BaseSettings):
         description="Bright Data customer ID",
     )
 
-    model_config = SettingsConfigDict(env_prefix="THIRDPARTY_", env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(env_prefix="THIRDPARTY_")
 
 
-class Settings(BaseSettings):
+class Settings(EnvSettings):
     """Root settings aggregating all configuration sections."""
 
     linkedin: LinkedInSettings = Field(default_factory=LinkedInSettings)
@@ -224,7 +234,6 @@ class Settings(BaseSettings):
     session_cookie_path: Path | None = Field(default=None)
 
     model_config = SettingsConfigDict(
-        env_file=".env",
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
@@ -234,7 +243,9 @@ class Settings(BaseSettings):
     def set_default_paths(self) -> "Settings":
         """Set default paths using absolute paths if not provided."""
         if self.session_cookie_path is None:
-            object.__setattr__(self, "session_cookie_path", PROJECT_ROOT / "data" / "session_cookies.json")
+            object.__setattr__(
+                self, "session_cookie_path", PROJECT_ROOT / "data" / "session_cookies.json"
+            )
         return self
 
 

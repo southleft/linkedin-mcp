@@ -183,14 +183,15 @@ class ContentAnalyzer:
 
         Returns: text, image, video, article, poll, document
         """
-        # Check for various media indicators in post data
-        if post.get("document"):
+        media = post.get("media")
+        nested = media if isinstance(media, dict) else {}
+        if post.get("document") or nested.get("document"):
             return "document"
-        if post.get("video"):
+        if post.get("video") or nested.get("video"):
             return "video"
         if post.get("article"):
             return "article"
-        if post.get("images") or post.get("media"):
+        if post.get("images") or nested.get("images") or (media and not nested):
             return "image"
         if post.get("poll"):
             return "poll"
@@ -278,18 +279,18 @@ class ContentAnalyzer:
         """Generate content recommendations based on analysis."""
         recommendations = []
 
-        if best_type:
-            recommendations.append(f"Focus on {best_type} content - it's your best performer")
+        if best_type and len(set(avg_by_type.values())) > 1:
+            recommendations.append(
+                f"Test another {best_type} post. This format averaged "
+                f"{avg_by_type[best_type]} reactions and comments per post in this sample."
+            )
 
-        if avg_by_length:
+        if len(set(avg_by_length.values())) > 1:
             best_length = max(avg_by_length.items(), key=lambda x: x[1])[0]
-            recommendations.append(f"Optimal post length: {best_length} (gets highest engagement)")
-
-        if "video" in avg_by_type and avg_by_type.get("video", 0) > avg_by_type.get("text", 0):
-            recommendations.append("Video content significantly outperforms text - increase video posts")
-
-        if "image" in avg_by_type:
-            recommendations.append("Posts with images generally get 2x more engagement")
+            recommendations.append(
+                f"Compare a {best_length} post on the same topic. That length averaged "
+                f"{avg_by_length[best_length]} reactions and comments in this sample."
+            )
 
         return recommendations
 
@@ -318,20 +319,21 @@ class PostingTimeAnalyzer:
 
         for post in posts:
             # Get post timestamp
-            timestamp = post.get("created", post.get("postedAt", post.get("created_at")))
+            timestamp = post.get("created") or post.get("postedAt") or post.get("created_at") or post.get("posted_at")
             if not timestamp:
                 continue
 
-            # Parse timestamp if string
-            if isinstance(timestamp, str):
-                try:
-                    dt = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-                except ValueError:
+            # Report both ISO dates and epoch seconds/milliseconds in host local time.
+            try:
+                if isinstance(timestamp, str) and timestamp.isdigit():
+                    timestamp = int(timestamp)
+                if isinstance(timestamp, str):
+                    dt = datetime.fromisoformat(timestamp.replace("Z", "+00:00")).astimezone()
+                elif isinstance(timestamp, (int, float)):
+                    dt = datetime.fromtimestamp(timestamp / 1000 if timestamp >= 10**11 else timestamp)
+                else:
                     continue
-            elif isinstance(timestamp, (int, float)):
-                # Unix timestamp (milliseconds)
-                dt = datetime.fromtimestamp(timestamp / 1000)
-            else:
+            except (ValueError, OverflowError, OSError):
                 continue
 
             # Get engagement
@@ -411,17 +413,22 @@ class AudienceAnalyzer:
         titles: Counter[str] = Counter()
 
         for comment in comments:
-            commenter = comment.get("commenter", {})
-            commenter_id = commenter.get("publicIdentifier", commenter.get("id", ""))
-
-            if commenter_id:
-                unique_commenters.add(commenter_id)
+            commenter = comment.get("author") or comment.get("commenter") or {}
+            commenter_id = (
+                comment.get("actor_urn")
+                or comment.get("actor_public_id")
+                or commenter.get("publicIdentifier")
+                or commenter.get("id")
+            )
+            if not commenter_id or str(commenter_id) in unique_commenters:
+                continue
+            unique_commenters.add(str(commenter_id))
 
             industry = commenter.get("industry", "")
             if industry:
                 industries[industry] += 1
 
-            title = commenter.get("title", commenter.get("headline", ""))
+            title = commenter.get("title") or commenter.get("headline") or ""
             # Extract key role from title
             if title:
                 title_lower = title.lower()
@@ -453,17 +460,17 @@ class AudienceAnalyzer:
 
         if industries:
             top_industry = industries.most_common(1)[0][0]
-            insights.append(f"Primary audience industry: {top_industry}")
+            insights.append(f"The most frequent listed industry was {top_industry}.")
 
         if titles:
             top_segment = titles.most_common(1)[0][0]
-            insights.append(f"Primary audience segment: {top_segment}")
+            insights.append(f"The most frequent headline category was {top_segment}.")
 
             if titles.get("Executive", 0) > 0:
                 exec_pct = round(
                     (titles["Executive"] / sum(titles.values())) * 100, 1
                 )
-                insights.append(f"{exec_pct}% of engaged audience are executives")
+                insights.append(f"{exec_pct}% of classified headlines included an executive title.")
 
         return insights
 

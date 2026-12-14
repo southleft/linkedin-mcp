@@ -7,10 +7,17 @@ Includes ProfileEnrichmentEngine for comprehensive multi-source profile data.
 
 import asyncio
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from linkedin_mcp.core.logging import get_logger
-from linkedin_mcp.services.browser import get_browser_automation
+from linkedin_mcp.services.browser import BrowserAutomation, get_browser_automation
+
+if TYPE_CHECKING:
+    from linkedin_mcp.services.linkedin.client import LinkedInClient
+    from linkedin_mcp.services.linkedin.fresh_data_client import FreshLinkedInDataClient
+    from linkedin_mcp.services.linkedin.professional_network_data_client import (
+        ProfessionalNetworkDataClient,
+    )
 
 logger = get_logger(__name__)
 
@@ -46,10 +53,10 @@ class ProfileEnrichmentEngine:
 
     def __init__(
         self,
-        linkedin_client: Any,
-        browser_automation: Any = None,
-        fresh_data_client: Any = None,
-        pnd_client: Any = None,  # Professional Network Data API client
+        linkedin_client: "LinkedInClient | None",
+        browser_automation: BrowserAutomation | None = None,
+        fresh_data_client: "FreshLinkedInDataClient | None" = None,
+        pnd_client: "ProfessionalNetworkDataClient | None" = None,
     ) -> None:
         self._client = linkedin_client
         self._browser = browser_automation
@@ -121,7 +128,7 @@ class ProfileEnrichmentEngine:
 
         # Map results back to their names
         source_results: dict[str, Any] = {}
-        for name, result in zip(task_names, results):
+        for name, result in zip(task_names, results, strict=False):
             if isinstance(result, Exception):
                 logger.debug(f"Enrichment source '{name}' failed", error=str(result))
                 source_results[name] = None
@@ -259,10 +266,13 @@ class ProfileEnrichmentEngine:
 
     async def _fetch_from_browser(self, public_id: str) -> dict[str, Any] | None:
         """Scrape profile data directly from LinkedIn page via browser."""
+        if not self._browser:
+            return None
         try:
             result = await self._browser.scrape_profile(public_id)
-            if result.get("success"):
-                return result.get("profile")
+            profile = result.get("profile")
+            if result.get("success") and isinstance(profile, dict):
+                return profile
             return None
         except Exception as e:
             logger.debug("Browser scrape failed", error=str(e))

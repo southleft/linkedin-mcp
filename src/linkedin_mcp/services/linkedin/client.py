@@ -7,11 +7,14 @@ with session persistence, rate limiting, and retry logic.
 
 import asyncio
 import json
+import re
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, ParamSpec, TypeVar
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlsplit
+from uuid import uuid4
 
 from requests.cookies import RequestsCookieJar
 from tenacity import (
@@ -33,6 +36,84 @@ logger = get_logger(__name__)
 
 P = ParamSpec("P")
 R = TypeVar("R")
+
+_PROFILE_URN = re.compile(r"urn:li:(?:fsd_profile|fs_miniProfile):([\w-]+)")
+_CONVERSATION_URN = re.compile(
+    r"urn:li:msg_conversation:\((urn:li:fsd_profile:[\w-]+),([\w+/=-]+)\)"
+)
+
+
+def _mapping(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _text(value: Any) -> str:
+    """LinkedIn uses both plain strings and nullable attributed text."""
+    if isinstance(value, dict):
+        value = value.get("text")
+    return value if isinstance(value, str) else ""
+
+
+def _timestamp(value: Any) -> int | None:
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,16}", value):
+        value = int(value)
+    return value if type(value) is int and value > 0 else None
+
+
+def _profile_urn(*candidates: Any) -> str:
+    for candidate in candidates:
+        match = _PROFILE_URN.fullmatch(_text(candidate))
+        if match:
+            return f"urn:li:fsd_profile:{match[1]}"
+    return ""
+
+
+def _thread_url(thread_id: str) -> str:
+    return f"https://www.linkedin.com/messaging/thread/{quote(thread_id, safe='=+-_')}/"
+
+
+def _participant(value: Any, mailbox_urn: str) -> dict[str, Any]:
+    participant = _mapping(value)
+    member = _mapping(_mapping(participant.get("participantType")).get("member"))
+    first = _text(member.get("firstName"))
+    last = _text(member.get("lastName"))
+    urn = _profile_urn(
+        participant.get("hostIdentityUrn"),
+        participant.get("profileUrn"),
+        member.get("profileUrn"),
+        member.get("dashEntityUrn"),
+        member.get("entityUrn"),
+        participant.get("entityUrn"),
+    )
+    if not urn:
+        # A compound participant URN can include both mailbox and sender.
+        # Only use the participant portion if the mailbox matches.
+        compound = re.fullmatch(
+            r"urn:li:msg_messagingParticipant:\((urn:li:fsd_profile:[\w-]+),"
+            r"(urn:li:fsd_profile:[\w-]+)\)",
+            _text(participant.get("entityUrn")),
+        )
+        if compound and compound[1] == mailbox_urn:
+            urn = compound[2]
+    return {
+        "name": f"{first} {last}".strip(),
+        "first_name": first,
+        "last_name": last,
+        "profile_url": _text(member.get("profileUrl")),
+        "profile_urn": urn,
+        "is_self": urn == mailbox_urn if urn and mailbox_urn else None,
+    }
+
+
+def _messaging_elements(data: dict[str, Any], *keys: str) -> list[dict[str, Any]]:
+    """A changed query shape or partial error must never look like a quiet inbox."""
+    root = _mapping(data.get("data"))
+    if not data.get("errors") and not root.get("errors"):
+        for key in keys:
+            elements = _mapping(root.get(key)).get("elements")
+            if isinstance(elements, list) and all(isinstance(e, dict) and e for e in elements):
+                return elements
+    raise LinkedInAPIError("LinkedIn returned an incomplete or unsupported messaging response")
 
 
 class RateLimiter:
@@ -125,6 +206,8 @@ class LinkedInClient:
         self._initialized = False
         self._headless_scraper = headless_scraper
         self._cached_profile_urn: str | None = None
+        self.mailbox_public_id: str | None = None
+        self._send_lock = asyncio.Lock()
 
     async def initialize(self) -> None:
         """
@@ -274,11 +357,11 @@ class LinkedInClient:
         browser-set cookies (bcookie, lidc, bscookie, etc.) that are required
         for full API access.
         """
-        if not self._client:
+        if not self._client or self._direct_cookies:
             return
 
         try:
-            self.cookie_path.parent.mkdir(parents=True, exist_ok=True)
+            self.cookie_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
 
             if hasattr(self._client, "client") and hasattr(self._client.client, "cookies"):
                 new_cookies = dict(self._client.client.cookies)
@@ -299,9 +382,19 @@ class LinkedInClient:
 
                 # Only save if we have cookies to save
                 if merged_cookies:
+
                     def write_cookies() -> None:
-                        with self.cookie_path.open("w") as f:
-                            json.dump(merged_cookies, f)
+                        # The temporary file is owner-only, including on first write.
+                        with NamedTemporaryFile(
+                            mode="w", dir=self.cookie_path.parent, delete=False
+                        ) as temp:
+                            path = Path(temp.name)
+                            try:
+                                json.dump(merged_cookies, temp)
+                                temp.close()
+                                path.replace(self.cookie_path)
+                            finally:
+                                path.unlink(missing_ok=True)
 
                     await asyncio.get_event_loop().run_in_executor(None, write_cookies)
                     logger.debug(
@@ -322,10 +415,8 @@ class LinkedInClient:
     async def _get_headless_scraper(self) -> Any:
         """Get or create a HeadlessLinkedInScraper for browser-based API calls.
 
-        Uses a persistent browser session stored at ~/.linkedin-mcp/browser-session/.
-        On first use, if no saved session exists, a visible browser window opens
-        for the user to log in to LinkedIn. After login, the session is saved and
-        all subsequent calls use a headless browser automatically.
+        Run linkedin-mcp-auth browser to create or renew the saved session.
+        MCP calls never launch an interactive sign-in window.
 
         Returns:
             Authenticated HeadlessLinkedInScraper instance.
@@ -446,11 +537,6 @@ class LinkedInClient:
         logger.info("Got user URN for connections", urn_id=urn_id)
         return await self._execute(self._client.get_profile_connections, urn_id=urn_id)
 
-    async def get_profile_contact_info(self, public_id: str) -> dict[str, Any]:
-        """Get profile contact information."""
-        logger.info("Fetching contact info", public_id=public_id)
-        return await self._execute(self._client.get_profile_contact_info, public_id)
-
     # ==========================================================================
     # Feed & Posts Methods
     # ==========================================================================
@@ -524,9 +610,18 @@ class LinkedInClient:
         post_urn: str,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
-        """Get comments on a post."""
+        """The legacy library prepends activity: itself and rejects other post IDs."""
+        activity_id = post_urn.removeprefix("urn:li:activity:")
+        if not re.fullmatch(r"[0-9]+", activity_id) or limit < 1:
+            raise ValueError("Expected an activity URN or numeric activity ID and a positive limit")
         logger.info("Fetching post comments", post_urn=post_urn, limit=limit)
-        return await self._execute(self._client.get_post_comments, post_urn, comment_count=limit)
+        comments = await self._execute(
+            self._client.get_post_comments, activity_id, comment_count=limit
+        )
+        # linkedin-api reports failed requests as [{}] and can over-fetch on later pages.
+        if not isinstance(comments, list) or any(not _mapping(comment) for comment in comments):
+            raise LinkedInAPIError("LinkedIn returned an invalid comments page")
+        return comments[:limit]
 
     async def react_to_post(
         self,
@@ -697,96 +792,49 @@ class LinkedInClient:
     # Messaging Methods (GraphQL-based - LinkedIn migrated from legacy REST)
     # ==========================================================================
 
-    async def _get_profile_urn(self) -> str:
-        """Get the authenticated user's profile URN for messaging API calls.
-
-        Tries multiple strategies and caches the result for the session.
-
-        Returns:
-            Profile URN string (e.g., 'ACoAAAClzUMBPjPkKDE5pXFQhnfQPlrPXRWq9eU')
-
-        Raises:
-            LinkedInAPIError: If profile URN cannot be determined.
-        """
-        # Return cached value if available
+    async def get_mailbox_urn(self) -> str:
+        """Identify the browser account. The legacy client may use a different login."""
         if self._cached_profile_urn:
             return self._cached_profile_urn
 
-        urn_id = None
+        self.mailbox_public_id = None
+        me = await self._headless_api_fetch("https://www.linkedin.com/voyager/api/me")
+        data = _mapping(me.get("data"))
+        mini = _mapping(me.get("miniProfile") or data.get("miniProfile"))
+        reference = _profile_urn(me.get("*miniProfile"), data.get("*miniProfile"))
+        included = [item for item in me.get("included") or [] if isinstance(item, dict)]
+        urn = _profile_urn(
+            reference,
+            mini.get("dashEntityUrn"),
+            mini.get("entityUrn"),
+            me.get("entityUrn"),
+            data.get("entityUrn"),
+        )
+        if not urn:
+            # Normalized /me responses sometimes return only one included profile.
+            profiles = {
+                _profile_urn(item.get("dashEntityUrn"), item.get("entityUrn")) for item in included
+            }
+            profiles.discard("")
+            if len(profiles) != 1:
+                raise LinkedInAuthError("Could not verify mailbox. Run linkedin-mcp-auth browser")
+            urn = profiles.pop()
 
-        # Strategy 1: Try get_user_profile via linkedin-api
-        try:
-            own_profile = await self._execute(self._client.get_user_profile)
-            if own_profile:
-                mini_profile = own_profile.get("miniProfile", {})
-                urn_id = (
-                    own_profile.get("member_urn")
-                    or own_profile.get("entityUrn")
-                    or own_profile.get("urn_id")
-                    or mini_profile.get("entityUrn")
-                    or mini_profile.get("objectUrn")
-                )
-                if urn_id and ":" in str(urn_id):
-                    urn_id = str(urn_id).split(":")[-1]
-        except Exception:
-            logger.debug("get_user_profile failed, trying direct API call")
+        # Do not use a slug from another included profile or a separate cookie login.
+        profiles_to_check = [mini, *included] if reference else [mini]
+        slugs = {
+            _text(profile.get("publicIdentifier"))
+            for profile in profiles_to_check
+            if _profile_urn(profile.get("dashEntityUrn"), profile.get("entityUrn")) == urn
+        }
+        slugs.discard("")
+        if len(slugs) == 1:
+            slug = slugs.pop()
+            if re.fullmatch(r"[\w-]+", slug):
+                self.mailbox_public_id = slug
 
-        # Strategy 2: /me API call via headless browser (bypasses bot detection)
-        if not urn_id:
-            try:
-                scraper = await self._get_headless_scraper()
-                me_data = await scraper.api_fetch(
-                    "https://www.linkedin.com/voyager/api/me",
-                )
-                # Response can have miniProfile at root or under data
-                mini = me_data.get("miniProfile", {})
-                data_section = me_data.get("data", {})
-
-                urn_id = (
-                    mini.get("dashEntityUrn")
-                    or mini.get("entityUrn")
-                    or me_data.get("entityUrn")
-                    or me_data.get("objectUrn")
-                    or me_data.get("*miniProfile")
-                    or data_section.get("*miniProfile")
-                )
-                if urn_id and ":" in str(urn_id):
-                    urn_id = str(urn_id).split(":")[-1]
-
-                # Also check included entities
-                if not urn_id:
-                    for item in me_data.get("included", []):
-                        entity_urn = item.get("entityUrn", "") or item.get("dashEntityUrn", "")
-                        if "fsd_profile" in entity_urn or "fs_miniProfile" in entity_urn:
-                            urn_id = entity_urn.split(":")[-1]
-                            break
-            except Exception:
-                logger.debug("Headless /me API call failed")
-
-        # Strategy 3: GraphQL identity endpoint via headless browser
-        if not urn_id:
-            try:
-                scraper = await self._get_headless_scraper()
-                data = await scraper.api_fetch(
-                    "https://www.linkedin.com/voyager/api/graphql"
-                    "?includeWebMetadata=true&variables=()"
-                    "&queryId=voyagerIdentityDashProfiles"
-                    ".b5c27c04968c409fc0ed3546575b9b7a",
-                    headers={"Accept": "application/vnd.linkedin.normalized+json+2.1"},
-                )
-                for item in data.get("included", []):
-                    entity_urn = item.get("entityUrn", "")
-                    if "fsd_profile" in entity_urn:
-                        urn_id = entity_urn.split(":")[-1]
-                        break
-            except Exception:
-                logger.debug("Headless GraphQL identity endpoint failed")
-
-        if not urn_id:
-            raise LinkedInAPIError("Could not extract profile URN for messaging")
-
-        self._cached_profile_urn = urn_id
-        return urn_id
+        self._cached_profile_urn = urn
+        return urn
 
     @staticmethod
     def _build_graphql_url(query_id: str, variables: str) -> str:
@@ -803,6 +851,7 @@ class LinkedInClient:
         Returns:
             Fully constructed URL string.
         """
+
         def _split_top_level(s: str) -> list[str]:
             """Split on commas not inside parentheses."""
             parts: list[str] = []
@@ -838,11 +887,7 @@ class LinkedInClient:
         )
 
     async def _graphql_fetch_async(self, query_id: str, variables: str) -> dict[str, Any]:
-        """Make a GraphQL request to LinkedIn's messaging API via the headless browser.
-
-        Uses the headless browser's fetch() to bypass LinkedIn's bot detection
-        that blocks all Python HTTP clients. The browser context provides real
-        TLS fingerprints and cookies automatically.
+        """Read messaging data in the dedicated signed-in browser.
 
         Args:
             query_id: The GraphQL query ID (e.g., 'messengerConversations.0d5e6781bbee71c3e51c8843c6519f48')
@@ -856,128 +901,78 @@ class LinkedInClient:
             LinkedInAuthError: On authentication failures.
             LinkedInRateLimitError: On rate limiting.
         """
-        self._ensure_initialized()
-        await self.rate_limiter.acquire()
-
-        url = self._build_graphql_url(query_id, variables)
-
-        try:
-            scraper = await self._get_headless_scraper()
-            result = await scraper.api_fetch(
-                url,
-                headers={"Accept": "application/graphql"},
-            )
-            return result
-        except Exception as e:
-            error_str = str(e).lower()
-            if "rate" in error_str or "limit" in error_str or "429" in error_str:
-                raise LinkedInRateLimitError(str(e), cause=e) from e
-            elif "auth" in error_str or "login" in error_str or "401" in error_str or "session expired" in error_str:
-                raise LinkedInAuthError(str(e), cause=e) from e
-            elif isinstance(e, (LinkedInAPIError, LinkedInAuthError, LinkedInRateLimitError)):
-                raise
-            else:
-                raise LinkedInAPIError(str(e), cause=e) from e
+        result = await self._headless_api_fetch(
+            self._build_graphql_url(query_id, variables),
+            headers={"Accept": "application/graphql"},
+        )
+        if not _mapping(result.get("data")) or result.get("errors"):
+            raise LinkedInAPIError("LinkedIn did not return a complete messaging response")
+        return result
 
     @staticmethod
-    def _normalize_conversation(element: dict[str, Any]) -> dict[str, Any]:
-        """Normalize a raw GraphQL conversation element into a clean dict.
-
-        Args:
-            element: Raw conversation element from GraphQL response.
-
-        Returns:
-            Normalized conversation dict with consistent field names.
-        """
-        # Extract participants
-        participants = []
-        for p in element.get("conversationParticipants", []):
-            pt = p.get("participantType", {})
-            member = pt.get("member", {})
-            if member:
-                first = member.get("firstName", {}).get("text", "")
-                last = member.get("lastName", {}).get("text", "")
-                participants.append({
-                    "name": f"{first} {last}".strip(),
-                    "first_name": first,
-                    "last_name": last,
-                    "profile_url": member.get("profileUrl", ""),
-                })
-
-        # Extract title and description (may be null in some response variants)
-        title_obj = element.get("title")
-        desc_obj = element.get("descriptionText")
-
-        title = ""
-        if isinstance(title_obj, dict):
-            title = title_obj.get("text", "")
-        elif title_obj:
-            title = str(title_obj)
-        # Fallback: derive title from non-self participants
-        if not title and participants:
-            other_participants = [p["name"] for p in participants if p["name"]]
-            title = ", ".join(other_participants) if other_participants else ""
-
-        preview = ""
-        if isinstance(desc_obj, dict):
-            preview = desc_obj.get("text", "")
-        elif desc_obj:
-            preview = str(desc_obj)
-
-        # Try to get latest message text from embedded messages
-        if not preview:
-            messages_data = element.get("messages", {})
-            if isinstance(messages_data, dict):
-                msg_elements = messages_data.get("elements", [])
-                if msg_elements:
-                    body = msg_elements[0].get("body", {})
-                    if isinstance(body, dict):
-                        preview = body.get("text", "")
-
+    def _normalize_conversation(element: dict[str, Any], mailbox_urn: str = "") -> dict[str, Any]:
+        """Normalize a conversation, keeping the newest embedded message and its author."""
+        participants = [
+            _participant(p, mailbox_urn) for p in element.get("conversationParticipants") or []
+        ]
+        title = _text(element.get("title")) or ", ".join(
+            p["name"] for p in participants if p["name"] and not p["is_self"]
+        )
+        embedded = _mapping(element.get("messages")).get("elements") or []
+        latest = max(
+            (m for m in embedded if isinstance(m, dict) and m),
+            key=lambda m: _timestamp(m.get("deliveredAt")) or 0,
+            default=None,
+        )
+        message = LinkedInClient._normalize_message(latest, mailbox_urn) if latest else None
+        preview = (message and message["body"]) or _text(element.get("descriptionText"))
+        unread = element.get("unreadCount")
+        unread = unread if type(unread) is int and unread >= 0 else 0
+        conversation_id = _text(element.get("entityUrn"))
+        thread = _CONVERSATION_URN.fullmatch(conversation_id)
         return {
-            "conversation_id": element.get("entityUrn", ""),
-            "backend_urn": element.get("backendUrn", ""),
+            "conversation_id": conversation_id,
+            "thread_url": _thread_url(thread[2]) if thread else None,
+            "backend_urn": _text(element.get("backendUrn")),
+            "mailbox_urn": mailbox_urn,
             "title": title,
             "last_message_preview": preview,
+            "last_message": message,
+            "last_message_direction": message["direction"] if message else "unknown",
             "participants": participants,
-            "last_activity_at": element.get("lastActivityAt"),
-            "created_at": element.get("createdAt"),
-            "unread_count": element.get("unreadCount", 0),
-            "is_read": element.get("read", True),
-            "is_group_chat": element.get("groupChat", False),
-            "state": element.get("state", ""),
-            "notification_status": element.get("notificationStatus", ""),
-            "categories": element.get("categories", []),
+            "last_activity_at": _timestamp(element.get("lastActivityAt"))
+            or (message and message["delivered_at"]),
+            "created_at": _timestamp(element.get("createdAt")),
+            "unread_count": unread,
+            "is_read": not unread and element.get("read") is not False,
+            "is_group_chat": True if len(participants) > 2 else element.get("groupChat"),
+            "state": _text(element.get("state")),
+            "notification_status": _text(element.get("notificationStatus")),
+            "categories": element.get("categories") or [],
         }
 
     @staticmethod
-    def _normalize_message(element: dict[str, Any]) -> dict[str, Any]:
-        """Normalize a raw GraphQL message element into a clean dict.
-
-        Args:
-            element: Raw message element from GraphQL response.
-
-        Returns:
-            Normalized message dict with consistent field names.
-        """
-        # Extract sender info
-        sender = element.get("sender", {})
-        pt = sender.get("participantType", {})
-        member = pt.get("member", {})
-        first = member.get("firstName", {}).get("text", "") if member else ""
-        last = member.get("lastName", {}).get("text", "") if member else ""
-
-        body = element.get("body", {})
-        body_text = body.get("text", "") if isinstance(body, dict) else str(body)
-
+    def _normalize_message(element: dict[str, Any], mailbox_urn: str = "") -> dict[str, Any]:
+        """Use stable LinkedIn identities for direction, never names or unread flags."""
+        sender = _participant(element.get("sender"), mailbox_urn)
+        is_self = sender["is_self"]
+        direction = "unknown" if is_self is None else ("outbound" if is_self else "inbound")
         return {
-            "message_id": element.get("entityUrn", ""),
-            "conversation_urn": element.get("backendConversationUrn", ""),
-            "sender_name": f"{first} {last}".strip(),
-            "sender_first_name": first,
-            "sender_last_name": last,
-            "body": body_text,
-            "delivered_at": element.get("deliveredAt"),
+            "message_id": _text(
+                element.get("entityUrn")
+                or element.get("backendUrn")
+                or element.get("backendMessageUrn")
+            ),
+            "conversation_urn": _text(element.get("backendConversationUrn")),
+            "sender_name": sender["name"],
+            "sender_first_name": sender["first_name"],
+            "sender_last_name": sender["last_name"],
+            "sender_profile_urn": sender["profile_urn"],
+            "sender_profile_url": sender["profile_url"],
+            "is_from_me": is_self,
+            "direction": direction,
+            "body": _text(element.get("body")),
+            "delivered_at": _timestamp(element.get("deliveredAt")),
         }
 
     async def get_conversations(self, limit: int = 20) -> list[dict[str, Any]]:
@@ -989,10 +984,11 @@ class LinkedInClient:
         Returns:
             List of normalized conversation dicts with participants, previews, and metadata.
         """
+        if not 1 <= limit <= 100:
+            raise ValueError("limit must be between 1 and 100")
         logger.info("Fetching conversations via GraphQL", limit=limit)
 
-        profile_urn = await self._get_profile_urn()
-        mailbox_urn = f"urn:li:fsd_profile:{profile_urn}"
+        mailbox_urn = await self.get_mailbox_urn()
         variables = f"mailboxUrn:{mailbox_urn}"
 
         data = await self._graphql_fetch_async(
@@ -1000,16 +996,15 @@ class LinkedInClient:
             variables=variables,
         )
 
-        # Navigate the response structure
-        root = data.get("data", {})
-        sync_token_data = root.get("messengerConversationsBySyncToken", {})
-        elements = sync_token_data.get("elements", [])
-
-        conversations = [self._normalize_conversation(el) for el in elements]
-
-        # Apply limit
-        if limit and len(conversations) > limit:
-            conversations = conversations[:limit]
+        elements = _messaging_elements(data, "messengerConversationsBySyncToken")
+        conversations = [self._normalize_conversation(el, mailbox_urn) for el in elements[:limit]]
+        if any(not conv["conversation_id"] for conv in conversations):
+            raise LinkedInAPIError("Conversation response is missing a thread identifier")
+        for conversation in conversations:
+            thread = _CONVERSATION_URN.fullmatch(conversation["conversation_id"])
+            if thread and thread[1] != mailbox_urn:
+                self._cached_profile_urn = self.mailbox_public_id = None
+                raise LinkedInAuthError("Unexpected mailbox. Run linkedin-mcp-auth browser")
 
         logger.info("Fetched conversations via GraphQL", count=len(conversations))
         return conversations
@@ -1030,11 +1025,16 @@ class LinkedInClient:
         Returns:
             Dict with conversation_id, messages list, and pagination info.
         """
-        logger.info(
-            "Fetching conversation messages via GraphQL",
-            conversation_id=conversation_id,
-            before_timestamp=before_timestamp,
-        )
+        if not 1 <= count <= 100:
+            raise ValueError("count must be between 1 and 100")
+        if before_timestamp is not None and before_timestamp <= 0:
+            raise ValueError("before_timestamp must be a positive timestamp in milliseconds")
+        thread = _CONVERSATION_URN.fullmatch(conversation_id)
+        if not thread:
+            raise ValueError("Use a conversation URN from get_conversations")
+        mailbox_urn = await self.get_mailbox_urn()
+        if thread[1] != mailbox_urn:
+            raise ValueError("Conversation belongs to a different mailbox")
 
         if before_timestamp is not None:
             # Paginated query with deliveredAt cursor
@@ -1054,27 +1054,41 @@ class LinkedInClient:
             variables=variables,
         )
 
-        # Navigate the response structure
-        root = data.get("data", {})
-        sync_token_data = root.get("messengerMessagesBySyncToken", {})
-        elements = sync_token_data.get("elements", [])
-
-        messages = [self._normalize_message(el) for el in elements]
-
-        # Determine pagination cursor (oldest message timestamp)
-        oldest_timestamp = None
-        if messages:
-            timestamps = [m["delivered_at"] for m in messages if m.get("delivered_at")]
-            if timestamps:
-                oldest_timestamp = min(timestamps)
-
-        logger.info("Fetched conversation messages via GraphQL", count=len(messages))
+        elements = _messaging_elements(
+            data,
+            "messengerMessagesBySyncToken",
+            "messengerMessagesByConversation",
+            "messengerMessagesByAnchorTimestamp",
+        )
+        messages = [self._normalize_message(el, mailbox_urn) for el in elements]
+        if any(not (m["message_id"] or m["delivered_at"]) for m in messages):
+            raise LinkedInAPIError("Missing message identifiers and timestamps")
+        if before_timestamp is not None:
+            if any(m["delivered_at"] is None for m in messages):
+                raise LinkedInAPIError("Cannot page messages without a timestamp")
+            # Some responses repeat the cursor message. Never return a stalled cursor.
+            messages = [m for m in messages if m["delivered_at"] < before_timestamp]
+        messages.sort(key=lambda m: m["delivered_at"] or 0, reverse=True)
+        split_timestamp = (
+            len(messages) > count
+            and messages[count - 1]["delivered_at"] == messages[count]["delivered_at"]
+        )
+        messages = messages[:count]
+        oldest = min((m["delivered_at"] for m in messages if m["delivered_at"]), default=None)
         return {
             "conversation_id": conversation_id,
+            "thread_url": _thread_url(thread[2]),
+            "mailbox_urn": mailbox_urn,
             "messages": messages,
             "message_count": len(messages),
-            "oldest_timestamp": oldest_timestamp,
-            "has_more": len(elements) >= count,
+            "oldest_timestamp": oldest,
+            # The initial sync query has a server-defined page size independent of count.
+            "has_more": oldest is not None and (before_timestamp is None or len(elements) >= count),
+            "pagination_warning": (
+                "Messages share a timestamp at the page boundary. Increase count before paging."
+                if split_timestamp
+                else None
+            ),
         }
 
     async def search_conversations(self, query: str, limit: int = 50) -> list[dict[str, Any]]:
@@ -1090,7 +1104,7 @@ class LinkedInClient:
         Returns:
             List of normalized conversation dicts that match the query.
         """
-        logger.info("Searching conversations", query=query, limit=limit)
+        logger.info("Searching conversations", limit=limit)
         query_lower = query.lower()
 
         all_conversations = await self.get_conversations(limit=limit)
@@ -1109,151 +1123,78 @@ class LinkedInClient:
                 if query_lower in title or query_lower in preview:
                     matches.append(conv)
 
-        logger.info("Search conversations matched", query=query, matches=len(matches))
+        logger.info("Search conversations matched", matches=len(matches))
         return matches
 
-    async def send_message(
-        self,
-        recipients: list[str],
-        text: str,
-    ) -> dict[str, Any]:
-        """
-        Send a message to one or more recipients.
+    async def send_message(self, recipients: list[str], text: str) -> dict[str, Any]:
+        """Use one verified send path. Never retry a failed send via another transport."""
+        return await self.send_message_headless(recipients=recipients, text=text)
 
-        Args:
-            recipients: List of profile public IDs (will be converted to URNs)
-            text: Message content
-
-        Returns:
-            dict with success status and details
-        """
-        logger.info("Sending message", recipient_count=len(recipients))
-
-        # Convert public IDs to member URNs
-        # linkedin-api expects URN IDs like "ACoAACX1hoMBvWqTY21JGe0z91mnmjmLy9Wen4w"
-        # not public IDs like "johndoe"
-        member_urns = []
-        for public_id in recipients:
-            try:
-                # Get profile to extract the URN
-                profile = await self._execute(self._client.get_profile, public_id)
-                if not profile:
-                    logger.warning("Could not find profile", public_id=public_id)
-                    continue
-
-                # Extract member URN from profile
-                # profile_urn is like "urn:li:fs_miniProfile:ACoAACX1hoMBvWqTY21JGe0z91mnmjmLy9Wen4w"
-                profile_urn = profile.get("profile_urn", "")
-                if profile_urn:
-                    member_id = profile_urn.split(":")[-1]
-                    member_urns.append(member_id)
-                    logger.debug("Converted public_id to URN", public_id=public_id, member_id=member_id)
-                else:
-                    # Try entityUrn as fallback
-                    entity_urn = profile.get("entityUrn", "")
-                    if entity_urn:
-                        member_id = entity_urn.split(":")[-1]
-                        member_urns.append(member_id)
-                    else:
-                        logger.warning("Could not extract URN from profile", public_id=public_id)
-            except Exception as e:
-                logger.warning("Failed to get profile for messaging", public_id=public_id, error=str(e))
-                continue
-
-        if not member_urns:
-            return {
-                "success": False,
-                "error": "Could not resolve any recipient URNs. Ensure recipients are valid LinkedIn public IDs.",
-            }
-
-        # Send the message
-        # linkedin-api send_message returns True on ERROR, False on success
-        result = await self._execute(
-            self._client.send_message,
-            text,
-            recipients=member_urns,
-        )
-
-        # Handle boolean return: True = error, False = success
-        if result is True:
-            return {
-                "success": False,
-                "error": "LinkedIn API returned an error. Message may not have been sent.",
-            }
-
-        return {
-            "success": True,
-            "message": "Message sent successfully",
-            "recipients": recipients,
-            "recipient_urns": member_urns,
+    @staticmethod
+    def _image_upload(path: str) -> dict[str, Any]:
+        """Pass only validated image bytes to the browser, never an arbitrary file path."""
+        image = Path(path)
+        if not image.is_absolute() or not image.is_file() or image.is_symlink():
+            raise ValueError("Provide an absolute path to a regular image file")
+        max_bytes = 10 * 1024 * 1024
+        with image.open("rb") as source:
+            content = source.read(max_bytes + 1)
+        if len(content) > max_bytes:
+            raise ValueError("Image exceeds 10 MB")
+        formats = {
+            ".png": ("image/png", b"\x89PNG\r\n\x1a\n"),
+            ".jpg": ("image/jpeg", b"\xff\xd8\xff"),
+            ".jpeg": ("image/jpeg", b"\xff\xd8\xff"),
+            ".gif": ("image/gif", b"GIF8"),
         }
+        suffix = image.suffix.lower()
+        if suffix not in formats or not content.startswith(formats[suffix][1]):
+            raise ValueError("Only PNG, JPEG and GIF images with matching extensions are supported")
+        return {"name": image.name, "mimeType": formats[suffix][0], "buffer": content}
 
-    async def _send_via_ui(
-        self,
-        scraper: Any,
-        text: str,
-        image_path: str | None = None,
+    @staticmethod
+    async def _send_image(
+        page: Any, thread_url: str, text: str, image: dict[str, Any]
     ) -> dict[str, Any]:
-        """Send a message using browser UI automation.
+        """Use only the unique empty composer at the requested thread, with a loaded preview."""
+        form = page.locator("main form.msg-form:visible")
+        await form.first.wait_for(state="visible", timeout=10000)
+        editor = form.locator(".msg-form__contenteditable:visible")
+        attachment = form.locator('input[accept="image/*"].msg-form__attachment-upload-input')
+        preview = form.locator(".msg-form__attachment, .msg-form__attachment-preview")
+        button = form.locator(".msg-form__send-button:visible")
+        if (
+            page.url != thread_url
+            or await form.count() != 1
+            or await editor.count() != 1
+            or await attachment.count() != 1
+            or await button.count() != 1
+            or (await editor.inner_text()).strip()
+            or await preview.count()
+        ):
+            return {"success": False, "error": "Could not verify a single empty thread composer"}
 
-        Used when attachments are needed or when API endpoints fail.
-        Assumes the browser is already navigated to the correct conversation thread.
+        await attachment.set_input_files(image)
+        await preview.first.wait_for(state="visible", timeout=15000)
+        await editor.fill(text)
+        if (
+            page.url != thread_url
+            or (await editor.inner_text()).strip() != text.strip()
+            or not await preview.first.is_visible()
+            or not await button.is_enabled()
+        ):
+            return {"success": False, "error": "Could not verify the thread, message and image"}
 
-        Args:
-            scraper: HeadlessLinkedInScraper instance.
-            text: Message text (can be empty if only sending an image).
-            image_path: Path to image file to attach.
-
-        Returns:
-            dict with success status.
-        """
-        page = scraper._page
-
-        # Attach image if provided
-        if image_path:
-            import os
-
-            if not os.path.exists(image_path):
-                return {"success": False, "error": f"Image file not found: {image_path}"}
-
-            file_input = await page.query_selector(
-                'input[accept="image/*"].msg-form__attachment-upload-input'
-            )
-            if not file_input:
-                return {"success": False, "error": "Could not find image upload input in messaging UI"}
-
-            await file_input.set_input_files(image_path)
-            logger.info("Image attached", path=image_path)
-            await asyncio.sleep(3)  # Wait for upload to complete
-
-        # Type message text if provided
-        if text and text.strip():
-            msg_input = await page.query_selector(
-                '.msg-form__contenteditable, '
-                '[contenteditable="true"][role="textbox"]'
-            )
-            if msg_input:
-                await msg_input.click()
-                await page.keyboard.type(text, delay=10)
-                await asyncio.sleep(0.5)
-
-        # Click send
-        send_btn = await page.query_selector('.msg-form__send-button')
-        if not send_btn:
-            return {"success": False, "error": "Could not find send button"}
-
-        is_disabled = await send_btn.get_attribute("disabled")
-        if is_disabled:
-            return {"success": False, "error": "Send button is disabled — message or image may not have loaded"}
-
-        await send_btn.click()
-        await asyncio.sleep(3)
-
-        return {
-            "success": True,
-            "message": "Message sent successfully" + (" with image" if image_path else ""),
-            "image_attached": bool(image_path),
-        }
+        async with page.expect_response(
+            lambda response: response.request.method == "POST"
+            and "voyagerMessagingDashMessengerMessages?action=createMessage" in response.url,
+            timeout=15000,
+        ) as pending:
+            await button.click(timeout=5000)
+        response = await pending.value
+        if not response.ok:
+            raise LinkedInAPIError("Image message was not confirmed")
+        return _mapping(await response.json())
 
     async def send_message_headless(
         self,
@@ -1262,223 +1203,95 @@ class LinkedInClient:
         recipients: list[str] | None = None,
         image_path: str | None = None,
     ) -> dict[str, Any]:
-        """Send a message via the headless browser transport.
-
-        Supports both replying to an existing conversation and starting a new one.
-        Optionally attach an image file.
-
-        Args:
-            text: Message content to send.
-            conversation_id: Conversation URN to reply to (from get_conversations results).
-            recipients: List of profile public IDs for a new message.
-                        Ignored if conversation_id is provided.
-            image_path: Absolute path to an image file to attach (png, jpg, gif, etc.).
-
-        Returns:
-            dict with success status and details.
-        """
+        """Reply once to a supplied thread or a uniquely verified direct conversation."""
         if not text or not text.strip():
             return {"success": False, "error": "Message text cannot be empty"}
-
-        if not conversation_id and not recipients:
+        if bool(conversation_id) == bool(recipients):
             return {"success": False, "error": "Provide either conversation_id or recipients"}
+        if recipients and (len(recipients) != 1 or not recipients[0].strip()):
+            return {"success": False, "error": "Provide exactly one recipient or a conversation ID"}
 
-        import uuid as _uuid
-
-        scraper = await self._get_headless_scraper()
-
-        # Get the authenticated user's mailbox URN
-        profile_urn = await self._get_profile_urn()
-        mailbox_urn = f"urn:li:fsd_profile:{profile_urn}"
-
-        if conversation_id:
-            # Reply to existing conversation
-            logger.info("Sending reply via headless browser", conversation_id=conversation_id)
-
-            # Navigate to the conversation thread
-            import re
-
-            thread_match = re.search(r"(2-[A-Za-z0-9+/=]+)", conversation_id)
-            if thread_match:
-                thread_id = thread_match.group(1)
-                page = scraper._page
-                await page.goto(
-                    f"https://www.linkedin.com/messaging/thread/{thread_id}/",
-                    wait_until="domcontentloaded",
-                    timeout=20000,
-                )
-                await asyncio.sleep(2)
-
-            if image_path:
-                # Use UI automation for image attachments
-                return await self._send_via_ui(scraper, text, image_path=image_path)
-
-            # Text-only: use the Dash createMessage API endpoint
-            result = await scraper.api_fetch(
-                "https://www.linkedin.com/voyager/api/"
-                "voyagerMessagingDashMessengerMessages?action=createMessage",
-                headers={"Content-Type": "application/json"},
-                method="POST",
-                body={
-                    "message": {
-                        "body": {
-                            "attributes": [],
-                            "text": text,
-                        },
-                        "renderContentUnions": [],
-                        "conversationUrn": conversation_id,
-                        "originToken": str(_uuid.uuid4()),
-                    },
-                    "mailboxUrn": mailbox_urn,
-                    "trackingId": str(_uuid.uuid4())[:16],
-                    "dedupeByClientGeneratedToken": False,
-                },
-            )
-            return {
-                "success": True,
-                "message": "Reply sent successfully",
-                "conversation_id": conversation_id,
-            }
-
-        else:
-            # Send to recipients by public ID
-            logger.info("Sending message via headless browser", recipients=recipients)
-
-            # Strategy 1: Check if an existing conversation exists with any recipient
-            # LinkedIn's new messaging system routes all messages through conversations
-            # First resolve the public ID to a display name for matching
-            recipient_names = {}
-            for public_id in recipients:
-                try:
-                    profile_data = await scraper.api_fetch(
-                        "https://www.linkedin.com/voyager/api/identity/dash/profiles"
-                        f"?q=memberIdentity&memberIdentity={public_id}"
-                        "&decorationId=com.linkedin.voyager.dash.deco.identity.profile"
-                        ".FullProfileWithEntities-91",
-                    )
-                    elements = profile_data.get("elements", [])
-                    if elements:
-                        el = elements[0]
-                        first = el.get("firstName", "")
-                        last = el.get("lastName", "")
-                        urn = el.get("entityUrn", "")
-                        if first or last:
-                            recipient_names[public_id] = {
-                                "name": f"{first} {last}".strip(),
-                                "first": first,
-                                "last": last,
-                                "urn": urn,
-                            }
-                except Exception:
-                    pass
-
+        image = None
+        if image_path:
             try:
-                all_convos = await self.get_conversations(limit=50)
-                for public_id in recipients:
-                    name_info = recipient_names.get(public_id, {})
-                    recipient_name = name_info.get("name", "").lower()
-                    recipient_urn = name_info.get("urn", "")
+                image = await asyncio.to_thread(self._image_upload, image_path)
+            except (ValueError, OSError) as exc:
+                return {"success": False, "error": str(exc)}
 
-                    for conv in all_convos:
-                        for p in conv.get("participants", []):
-                            p_name = p.get("name", "").lower()
-                            p_url = p.get("profile_url", "")
+        async with self._send_lock:
+            # Refresh identity for writes, even if a prior browser session was cached.
+            self._cached_profile_urn = self.mailbox_public_id = None
+            if recipients:
+                conversation = await self.get_conversation_details(recipients[0])
+                if not conversation.get("conversation_id"):
+                    return conversation
+                conversation_id = conversation["conversation_id"]
 
-                            # Match by name, public ID in URL, or URN
-                            if (
-                                (recipient_name and recipient_name == p_name)
-                                or public_id.lower() in p_url.lower()
-                                or (recipient_urn and recipient_urn.split(":")[-1] in p_url)
-                            ):
-                                logger.info(
-                                    "Found existing conversation for recipient",
-                                    public_id=public_id,
-                                    matched_name=p_name,
-                                    conversation_id=conv["conversation_id"],
-                                )
-                                return await self.send_message_headless(
-                                    text=text,
-                                    conversation_id=conv["conversation_id"],
-                                )
-            except Exception as e:
-                logger.debug("Conversation lookup failed", error=str(e))
+            match = _CONVERSATION_URN.fullmatch(conversation_id or "")
+            if not match or not match[2].startswith("2-"):
+                return {"success": False, "error": "Use a thread URN returned by get_conversations"}
+            mailbox_urn = await self.get_mailbox_urn()
+            if match[1] != mailbox_urn:
+                return {"success": False, "error": "Conversation belongs to a different mailbox"}
 
-            # Strategy 2: UI automation for truly new conversations
-            logger.info("No existing conversation found, using UI automation", recipients=recipients)
-
+            await self.rate_limiter.acquire()
+            scraper = await self._get_headless_scraper()
             page = scraper._page
-            await page.goto(
-                "https://www.linkedin.com/messaging/thread/new/",
-                wait_until="domcontentloaded",
-                timeout=20000,
-            )
-            await asyncio.sleep(2)
+            thread_url = _thread_url(match[2])
+            response = await page.goto(thread_url, wait_until="domcontentloaded", timeout=20000)
+            if page.url != thread_url or response is None or not response.ok:
+                return {"success": False, "error": "LinkedIn did not open the requested thread"}
 
-            # Type the recipient name in the search field
-            recipient_input = await page.query_selector(
-                'input[name="searchTerm"], '
-                'input[placeholder*="Type a name"], '
-                'input[role="combobox"]'
-            )
-            if not recipient_input:
+            # Once the send starts, an exception or missing receipt means unknown delivery.
+            # Retrying by another route could duplicate the message.
+            try:
+                if image:
+                    result = await self._send_image(page, thread_url, text, image)
+                    if result.get("success") is False:
+                        return result
+                else:
+                    result = await scraper.api_fetch(
+                        "https://www.linkedin.com/voyager/api/"
+                        "voyagerMessagingDashMessengerMessages?action=createMessage",
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                        body={
+                            "message": {
+                                "body": {"attributes": [], "text": text},
+                                "renderContentUnions": [],
+                                "conversationUrn": conversation_id,
+                                "originToken": str(uuid4()),
+                            },
+                            "mailboxUrn": mailbox_urn,
+                            "trackingId": str(uuid4())[:16],
+                            "dedupeByClientGeneratedToken": True,
+                        },
+                    )
+                receipt = _mapping(result.get("value") or result)
+                message = _mapping(receipt.get("message") or receipt)
+                message_id = _text(message.get("entityUrn") or message.get("backendUrn"))
+                if (
+                    result.get("error")
+                    or result.get("errors")
+                    or result.get("success") is False
+                    or result.get("status", 200) >= 400
+                    or not message_id.startswith("urn:li:")
+                    or message.get("conversationUrn", conversation_id) != conversation_id
+                ):
+                    raise LinkedInAPIError("No matching message receipt")
+            except Exception:
                 return {
                     "success": False,
-                    "error": "Could not find recipient input field in messaging UI",
+                    "delivery_status": "unknown",
+                    "error": "Delivery unconfirmed. Check LinkedIn before attempting another send.",
+                    "conversation_id": conversation_id,
                 }
-
-            await recipient_input.click()
-            await recipient_input.type(recipients[0], delay=50)
-            await asyncio.sleep(2)
-
-            # Select the first matching result
-            result_option = await page.query_selector(
-                '[role="option"], '
-                '.msg-connections-typeahead__search-result, '
-                'li[class*="typeahead"]'
-            )
-            if result_option:
-                await result_option.click()
-                await asyncio.sleep(1)
-            else:
-                return {
-                    "success": False,
-                    "error": f"Could not find recipient '{recipients[0]}' in LinkedIn search",
-                }
-
-            # Type the message
-            msg_input = await page.query_selector(
-                '.msg-form__contenteditable, '
-                '[contenteditable="true"], '
-                '[role="textbox"]'
-            )
-            if not msg_input:
-                return {
-                    "success": False,
-                    "error": "Could not find message input field",
-                }
-
-            await msg_input.click()
-            await page.keyboard.type(text, delay=10)
-            await asyncio.sleep(1)
-
-            # Click send
-            send_btn = await page.query_selector(
-                '.msg-form__send-button, '
-                'button[type="submit"]'
-            )
-            if send_btn:
-                await send_btn.click()
-                await asyncio.sleep(3)
-            else:
-                return {
-                    "success": False,
-                    "error": "Could not find send button",
-                }
-
             return {
                 "success": True,
-                "message": "Message sent successfully",
-                "recipients": recipients,
+                "message": "Reply accepted by LinkedIn",
+                "message_id": message_id,
+                "conversation_id": conversation_id,
+                "image_attached": bool(image),
             }
 
     # ==========================================================================
@@ -1915,40 +1728,42 @@ class LinkedInClient:
     # Additional Messaging Methods
     # ==========================================================================
 
-    async def get_conversation_details(self, profile_urn: str) -> dict[str, Any]:
-        """
-        Get conversation ID and details for a specific profile.
-
-        Uses the conversations list to find a conversation with the given profile URN.
-        Falls back to the legacy API if GraphQL search does not find a match.
-
-        Args:
-            profile_urn: Profile URN ID (e.g., "ACoAACX1hoMBvWqTY21JGe0z91mnmjmLy9Wen4w")
-
-        Returns:
-            Conversation details including conversation ID
-        """
-        logger.info("Fetching conversation details via GraphQL", profile_urn=profile_urn)
-
-        # Search conversations for one that includes this profile URN in participants
-        conversations = await self.get_conversations(limit=50)
-        for conv in conversations:
-            conv_id = conv.get("conversation_id", "")
-            if profile_urn in conv_id:
-                return conv
-            # Also check participant profile URLs
-            for p in conv.get("participants", []):
-                if profile_urn in p.get("profile_url", ""):
-                    return conv
-
-        # If not found via GraphQL, try legacy method as fallback
+    @staticmethod
+    def _matches_recipient(participant: dict[str, Any], identifier: str) -> bool:
+        """Match a complete public slug or exact profile URN, never a name or substring."""
+        urn = _profile_urn(identifier)
+        if urn or identifier.startswith("ACo"):
+            return participant.get("profile_urn") == (urn or f"urn:li:fsd_profile:{identifier}")
         try:
-            return await self._execute(self._client.get_conversation_details, profile_urn)
-        except Exception:
-            return {
-                "success": False,
-                "error": f"No conversation found for profile URN: {profile_urn}",
-            }
+            url = urlsplit(participant.get("profile_url") or "")
+        except ValueError:
+            return False
+        if url.scheme != "https" or url.netloc not in {"www.linkedin.com", "linkedin.com"}:
+            return False
+        match = re.fullmatch(r"/in/([^/]+)/?", unquote(url.path))
+        return bool(match and match[1].casefold() == identifier.casefold())
+
+    async def get_conversation_details(self, profile_urn: str) -> dict[str, Any]:
+        """Find exactly one recent non-group conversation with the requested profile."""
+        matches = []
+        for conversation in await self.get_conversations(limit=100):
+            participants = conversation["participants"]
+            others = [p for p in participants if p.get("is_self") is not True]
+            if (
+                conversation["is_group_chat"] is False
+                and len(others) == 1
+                and self._matches_recipient(others[0], profile_urn.strip())
+            ):
+                matches.append(conversation)
+        if len(matches) == 1:
+            return matches[0]
+        return {
+            "success": False,
+            "error": (
+                "Could not verify one recent direct conversation. Use an explicit conversation "
+                "ID from get_conversations or start a new conversation in LinkedIn."
+            ),
+        }
 
     async def get_mailbox_counts(self) -> dict[str, Any]:
         """Get unread message counts for the user's mailbox.
@@ -1957,8 +1772,7 @@ class LinkedInClient:
             Dict with mailbox count data from LinkedIn's GraphQL API.
         """
         logger.info("Fetching mailbox counts via GraphQL")
-        profile_urn = await self._get_profile_urn()
-        mailbox_urn = f"urn:li:fsd_profile:{profile_urn}"
+        mailbox_urn = await self.get_mailbox_urn()
         variables = f"mailboxUrn:{mailbox_urn}"
 
         data = await self._graphql_fetch_async(
@@ -1966,7 +1780,7 @@ class LinkedInClient:
             variables=variables,
         )
 
-        return data.get("data", {})
+        return _mapping(data.get("data"))
 
     async def mark_conversation_as_seen(self, conversation_urn: str) -> dict[str, Any]:
         """
@@ -1978,7 +1792,8 @@ class LinkedInClient:
         Returns:
             dict with success status
         """
-        logger.info("Marking conversation as seen", conversation_urn=conversation_urn)
+        logger.info("Marking conversation as seen")
+        self._ensure_initialized()
         result = await self._execute(self._client.mark_conversation_as_seen, conversation_urn)
 
         # linkedin-api returns True on ERROR, False on success
@@ -1998,31 +1813,35 @@ class LinkedInClient:
     # Headless Browser Search & Feed Methods
     # ==========================================================================
 
-    async def _headless_api_fetch(self, url: str) -> dict[str, Any]:
-        """Make a Voyager API call via the headless browser.
-
-        Handles rate limiting, scraper initialization, and error classification.
-
-        Args:
-            url: Full URL to fetch via the browser context.
-
-        Returns:
-            Parsed JSON response dict.
-        """
+    async def _headless_api_fetch(
+        self, url: str, headers: dict[str, str] | None = None
+    ) -> dict[str, Any]:
+        """Rate-limit browser reads and keep private request URLs out of errors."""
         await self.rate_limiter.acquire()
         scraper = await self._get_headless_scraper()
         try:
-            return await scraper.api_fetch(url)
-        except Exception as e:
-            error_str = str(e).lower()
-            if "rate" in error_str or "limit" in error_str or "429" in error_str:
-                raise LinkedInRateLimitError(str(e), cause=e) from e
-            elif "auth" in error_str or "login" in error_str or "401" in error_str:
-                raise LinkedInAuthError(str(e), cause=e) from e
-            elif isinstance(e, (LinkedInAPIError, LinkedInAuthError, LinkedInRateLimitError)):
-                raise
-            else:
-                raise LinkedInAPIError(str(e), cause=e) from e
+            result = await scraper.api_fetch(url, headers=headers)
+            if not isinstance(result, dict):
+                raise LinkedInAPIError("Unsupported LinkedIn response")
+            return result
+        except LinkedInAuthError:
+            self._cached_profile_urn = self.mailbox_public_id = None
+            raise
+        except (LinkedInAPIError, LinkedInRateLimitError):
+            raise
+        except Exception as exc:
+            # Browser exception details can contain private URNs and request URLs.
+            message = str(exc).lower()
+            if "429" in message or "rate limit" in message:
+                raise LinkedInRateLimitError() from exc
+            if any(word in message for word in ("401", "403", "login", "session expired")):
+                self._cached_profile_urn = self.mailbox_public_id = None
+                raise LinkedInAuthError("Sign in using linkedin-mcp-auth browser") from exc
+            if "executable doesn't exist" in message:
+                raise LinkedInAPIError(
+                    "Executable doesn't exist. Run playwright install chromium"
+                ) from exc
+            raise LinkedInAPIError("LinkedIn browser request failed") from exc
 
     @staticmethod
     def _build_search_url(
@@ -2147,8 +1966,6 @@ class LinkedInClient:
         summary_obj = entity.get("summary", {})
         nav_url = entity.get("navigationUrl", "")
 
-        # Extract insight text (often contains engagement info)
-        insights = entity.get("insightsResolutionResults", [])
         reactions_count = 0
         comments_count = 0
         reposts_count = 0
@@ -2201,10 +2018,10 @@ class LinkedInClient:
 
         url = (
             "https://www.linkedin.com/voyager/api/graphql"
-            "?variables=(count:{count},start:0)"
+            f"?variables=(count:{limit},start:0)"
             "&queryId=voyagerFeedDashTimeline"
             ".d805e081daaa77c0cd24e75e44580fa8"
-        ).format(count=limit)
+        )
 
         data = await self._headless_api_fetch(url)
 
@@ -2377,5 +2194,6 @@ class LinkedInClient:
             except Exception as e:
                 logger.warning("Failed to close headless scraper", error=str(e))
             self._headless_scraper = None
+        self._cached_profile_urn = self.mailbox_public_id = None
         await self._save_cookies()
         logger.info("LinkedIn client closed")

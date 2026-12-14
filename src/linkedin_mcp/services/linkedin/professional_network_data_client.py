@@ -18,11 +18,21 @@ and additional features like article retrieval and profile interests.
 Subscribe: https://rapidapi.com/pnd-team-pnd-team/api/professional-network-data
 """
 
-import asyncio
+import re
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 import httpx
 import structlog
+
+from linkedin_mcp.services.linkedin.post_data import (
+    ProviderPage,
+    ProviderReadError,
+    provider_comment,
+    provider_post,
+    provider_rows,
+    social_count,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -95,8 +105,8 @@ class ProfessionalNetworkDataClient:
         self,
         method: str,
         endpoint: str,
-        params: dict | None = None,
-        json_data: dict | None = None,
+        params: dict[str, Any] | None = None,
+        json_data: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """
         Make an API request with standard error handling.
@@ -120,51 +130,24 @@ class ProfessionalNetworkDataClient:
                 response = await client.post(url, json=json_data)
 
             if response.status_code == 200:
-                return response.json()
-            elif response.status_code == 403:
-                error_msg = response.json().get("message", "Access denied")
-                logger.error(
-                    "Professional Network Data API subscription required",
-                    status=response.status_code,
-                    error=error_msg,
-                    endpoint=endpoint,
-                )
-                raise PermissionError(
-                    f"Professional Network Data API: {error_msg}. "
-                    f"Subscribe at: https://rapidapi.com/pnd-team-pnd-team/api/professional-network-data"
-                )
-            elif response.status_code == 429:
-                error_msg = response.json().get("message", "Rate limited")
-                logger.warning(
-                    "Professional Network Data API rate limited",
-                    error=error_msg,
-                    endpoint=endpoint,
-                )
-                raise RuntimeError(f"Professional Network Data API rate limited: {error_msg}")
-            elif response.status_code == 404:
-                error_data = response.json() if response.text else {}
-                error_msg = error_data.get("message", "Endpoint not found")
-                logger.error(
-                    "Professional Network Data API endpoint not found",
-                    status=response.status_code,
-                    error=error_msg,
-                    endpoint=endpoint,
-                )
-                raise RuntimeError(f"Professional Network Data API endpoint not found: {error_msg}")
-            else:
-                logger.error(
-                    "API request failed",
-                    endpoint=endpoint,
-                    status=response.status_code,
-                    error=response.text[:500],
-                )
-                return None
-
+                payload = response.json()
+                return payload if isinstance(payload, dict) else None
+            # Provider errors can echo identifiers or request credentials.
+            logger.warning("PND request failed", endpoint=endpoint, status=response.status_code)
+            if endpoint in {"/get-profile-posts", "/get-profile-posts-comments"}:
+                raise ProviderReadError(response.status_code)
+            if response.status_code == 403:
+                raise PermissionError("Professional Network Data API subscription required")
+            if response.status_code == 429:
+                raise RuntimeError("Professional Network Data API rate limited")
+            if response.status_code == 404:
+                raise RuntimeError("Professional Network Data API endpoint not found")
+            return None
         except (PermissionError, RuntimeError):
             raise
         except Exception as e:
-            logger.error("API request error", endpoint=endpoint, error=str(e))
-            raise RuntimeError(f"Professional Network Data API error: {str(e)}")
+            logger.error("PND request error", endpoint=endpoint, error_type=type(e).__name__)
+            raise RuntimeError("Professional Network Data API request failed") from None
 
     # =========================================================================
     # Profile APIs (People Enrichment)
@@ -238,7 +221,7 @@ class ProfessionalNetworkDataClient:
             title_keywords: Filter by job title keywords
             company_names: Filter by current company names
             company_ids: Filter by LinkedIn company IDs
-            locations: Filter by location names
+            locations: Retained for compatibility. Use geo_codes to filter locations.
             geo_codes: Filter by LinkedIn geo codes
             industries: Filter by industry codes
             seniority_levels: Filter by seniority (e.g., "Director", "VP")
@@ -248,6 +231,9 @@ class ProfessionalNetworkDataClient:
         Returns:
             List of profile dicts
         """
+        if locations:
+            logger.warning("Location names are unsupported in profile searches. Use geo_codes to filter.")
+
         # Build search parameters
         search_params: dict[str, Any] = {}
         if query:
@@ -306,15 +292,14 @@ class ProfessionalNetworkDataClient:
         Returns:
             Dict with interests, companies followed, schools, etc.
         """
-        if not linkedin_url and not public_id:
+        if public_id:
+            username = public_id
+        elif linkedin_url:
+            username = linkedin_url.split("/in/")[-1].rstrip("/")
+        else:
             return {"error": "Must provide either linkedin_url or public_id"}
 
-        if not linkedin_url and public_id:
-            linkedin_url = f"https://www.linkedin.com/in/{public_id}"
-
         try:
-            # Use username from public_id for the interests endpoint
-            username = public_id or linkedin_url.split("/in/")[-1].rstrip("/")
             data = await self._make_request(
                 "POST",
                 "/profiles/interests/groups",
@@ -583,14 +568,11 @@ class ProfessionalNetworkDataClient:
                 params={"domain": domain},
             )
 
-            if data:
-                # Handle both direct dict response and nested "data" key
-                if isinstance(data, dict):
-                    company_data = data.get("data", data) if "data" in data else data
-                    # Skip if it's just an error response
-                    if company_data and not company_data.get("error"):
-                        logger.info("Company lookup by domain successful", domain=domain)
-                        return self._normalize_company(company_data)
+            if data and isinstance(data, dict):
+                company_data = data.get("data", data)
+                if isinstance(company_data, dict) and company_data and not company_data.get("error"):
+                    logger.info("Company lookup by domain successful", domain=domain)
+                    return self._normalize_company(company_data)
             return None
 
         except (PermissionError, RuntimeError):
@@ -625,13 +607,11 @@ class ProfessionalNetworkDataClient:
                 params={"url": article_url},
             )
 
-            if data:
-                # Handle both direct dict response and nested "data" key
-                if isinstance(data, dict):
-                    article_data = data.get("data", data) if "data" in data else data
-                    if article_data and not article_data.get("error"):
-                        logger.info("Article lookup successful", url=article_url)
-                        return self._normalize_article(article_data)
+            if data and isinstance(data, dict):
+                article_data = data.get("data", data)
+                if isinstance(article_data, dict) and article_data and not article_data.get("error"):
+                    logger.info("Article lookup successful", url=article_url)
+                    return self._normalize_article(article_data)
             return None
 
         except (PermissionError, RuntimeError):
@@ -657,15 +637,14 @@ class ProfessionalNetworkDataClient:
         Returns:
             List of article dicts
         """
-        if not linkedin_url and not public_id:
+        if public_id:
+            username = public_id
+        elif linkedin_url:
+            username = linkedin_url.split("/in/")[-1].rstrip("/")
+        else:
             return []
 
-        if not linkedin_url and public_id:
-            linkedin_url = f"https://www.linkedin.com/in/{public_id}"
-
         try:
-            # Use username from public_id for the articles endpoint
-            username = public_id or linkedin_url.split("/in/")[-1].rstrip("/")
             data = await self._make_request(
                 "GET",
                 "/get-user-articles",
@@ -710,38 +689,57 @@ class ProfessionalNetworkDataClient:
         Args:
             linkedin_url: Full LinkedIn profile URL
             public_id: LinkedIn public ID (e.g., "williamhgates")
-            post_type: Type of content - "posts", "comments", or "reactions"
+            post_type: This endpoint supports "posts" only.
             limit: Maximum posts to return
 
         Returns:
             List of post dicts with content, engagement counts, media
         """
-        if not linkedin_url and not public_id:
-            logger.error("Must provide either linkedin_url or public_id")
-            return []
+        if not public_id and linkedin_url:
+            url = urlsplit(linkedin_url)
+            if url.hostname in {"linkedin.com", "www.linkedin.com"} and url.path.startswith("/in/"):
+                public_id = unquote(url.path[4:].strip("/"))
+        if not public_id or not re.fullmatch(r"[\w-]+", public_id) or post_type != "posts":
+            raise ValueError("PND post discovery requires a public profile username and type posts")
 
-        if not linkedin_url and public_id:
-            linkedin_url = f"https://www.linkedin.com/in/{public_id}"
+        return await self._post_pages("/get-profile-posts", {"username": public_id}, limit)
 
-        try:
-            data = await self._make_request(
-                "GET",
-                "/person-posts",
-                params={"link": linkedin_url, "type": post_type},
-            )
-
-            if data and data.get("data"):
-                posts = data["data"]
-                normalized = [self._normalize_post(p) for p in posts[:limit]]
-                logger.info("Profile posts retrieved", count=len(normalized))
-                return normalized
-            return []
-
-        except PermissionError:
-            raise
-        except Exception as e:
-            logger.error("Profile posts error", error=str(e))
-            return []
+    async def _post_pages(
+        self, endpoint: str, params: dict[str, Any], limit: int
+    ) -> list[dict[str, Any]]:
+        """PND v1 uses a previous-page token and distinct offsets for posts and comments."""
+        comments = endpoint == "/get-profile-posts-comments"
+        normalize = self._normalize_comment if comments else self._normalize_post
+        results = ProviderPage()
+        # Each documented response page contains up to 50 entries. Bound requests
+        # even if an upstream server keeps returning the same pagination token.
+        for index in range(2):
+            query = {"page": index + 1} if comments else {"start": index * 50}
+            payload = await self._make_request("GET", endpoint, params={**params, **query})
+            rows = provider_rows(payload)
+            for row in rows:
+                item = normalize(row)
+                if not comments:
+                    # A repost can be the first result even for an author's own profile.
+                    author = item["author"].get("publicIdentifier")
+                    if item.get("reposted") or (
+                        author and str(author).casefold() != params["username"].casefold()
+                    ):
+                        results.skipped_reposts = True
+                        continue
+                if len(results) >= limit:
+                    results.truncated = True
+                    break
+                results.append(item)
+            payload = payload or {}
+            token = payload.get("paginationToken")
+            total = social_count(payload.get("total"))
+            if not rows or not token or len(results) >= limit or index == 1:
+                if token or (total and total > len(results)):
+                    results.truncated = True
+                break
+            params["paginationToken"] = token
+        return results
 
     async def get_company_posts(
         self,
@@ -833,7 +831,7 @@ class ProfessionalNetworkDataClient:
     async def get_post_comments(
         self,
         post_urn: str,
-        sort_by: str = "relevance",
+        sort_by: str = "recent",
         limit: int = 50,
     ) -> list[dict[str, Any]]:
         """
@@ -847,32 +845,15 @@ class ProfessionalNetworkDataClient:
         Returns:
             List of comment dicts with author info
         """
-        # Convert URN to URL
-        activity_id = post_urn.split(":")[-1]
-        post_url = f"https://www.linkedin.com/feed/update/urn:li:activity:{activity_id}"
-
-        try:
-            data = await self._make_request(
-                "GET",
-                "/post-comments",
-                params={
-                    "link": post_url,
-                    "sort_by": "Most relevant" if sort_by == "relevance" else "Most recent",
-                },
-            )
-
-            if data and data.get("data"):
-                comments = data["data"]
-                normalized = [self._normalize_comment(c) for c in comments[:limit]]
-                logger.info("Post comments retrieved", count=len(normalized))
-                return normalized
-            return []
-
-        except PermissionError:
-            raise
-        except Exception as e:
-            logger.error("Post comments error", error=str(e))
-            return []
+        # PND documents the numeric activity ID contained in comment permalinks.
+        activity_id = post_urn.removeprefix("urn:li:activity:")
+        if not re.fullmatch(r"[0-9]+", activity_id):
+            raise ValueError("PND comments require a LinkedIn activity URN")
+        return await self._post_pages(
+            "/get-profile-posts-comments",
+            {"urn": activity_id, "sort": "mostRecent" if sort_by == "recent" else "mostRelevant"},
+            limit,
+        )
 
     async def get_post_reactions(
         self,
@@ -991,7 +972,7 @@ class ProfessionalNetworkDataClient:
     # Normalization Methods
     # =========================================================================
 
-    def _normalize_profile(self, data: dict) -> dict[str, Any]:
+    def _normalize_profile(self, data: dict[str, Any]) -> dict[str, Any]:
         """Normalize profile data to consistent format."""
         return {
             "id": data.get("profile_id") or data.get("public_id") or data.get("urn", "").split(":")[-1],
@@ -1023,7 +1004,9 @@ class ProfessionalNetworkDataClient:
             "source": "professional_network_data_api",
         }
 
-    def _normalize_experiences(self, experiences: list) -> list[dict]:
+    def _normalize_experiences(
+        self, experiences: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
         """Normalize experience data."""
         normalized = []
         for exp in experiences:
@@ -1039,7 +1022,9 @@ class ProfessionalNetworkDataClient:
             })
         return normalized
 
-    def _normalize_education(self, education: list) -> list[dict]:
+    def _normalize_education(
+        self, education: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
         """Normalize education data."""
         normalized = []
         for edu in education:
@@ -1056,7 +1041,7 @@ class ProfessionalNetworkDataClient:
             })
         return normalized
 
-    def _normalize_company(self, data: dict) -> dict[str, Any]:
+    def _normalize_company(self, data: dict[str, Any]) -> dict[str, Any]:
         """Normalize company data to consistent format."""
         return {
             "id": data.get("company_id") or data.get("id"),
@@ -1082,52 +1067,13 @@ class ProfessionalNetworkDataClient:
             "source": "professional_network_data_api",
         }
 
-    def _normalize_post(self, data: dict) -> dict[str, Any]:
-        """Normalize post data to consistent format."""
-        return {
-            "urn": data.get("urn") or data.get("post_urn"),
-            "text": data.get("text") or data.get("commentary"),
-            "post_url": data.get("post_url") or data.get("url"),
-            "author": {
-                "name": data.get("poster_name") or data.get("author_name"),
-                "headline": data.get("poster_headline") or data.get("author_headline"),
-                "profile_url": data.get("poster_linkedin_url") or data.get("author_url"),
-                "profile_image": data.get("poster_image_url") or data.get("author_image"),
-            },
-            "engagement": {
-                "likes": data.get("num_likes", 0),
-                "comments": data.get("num_comments", 0),
-                "reposts": data.get("num_reposts", 0),
-            },
-            "media": {
-                "images": data.get("images", []),
-                "video": data.get("video"),
-                "document": data.get("document"),
-            },
-            "posted_at": data.get("time") or data.get("posted_at"),
-            "source": "professional_network_data_api",
-        }
+    def _normalize_post(self, data: dict[str, Any]) -> dict[str, Any]:
+        return provider_post(data, "professional_network_data_api")
 
-    def _normalize_comment(self, data: dict) -> dict[str, Any]:
-        """Normalize comment data to consistent format."""
-        return {
-            "id": data.get("comment_id") or data.get("id"),
-            "text": data.get("text") or data.get("comment"),
-            "author": {
-                "name": data.get("commenter_name") or data.get("author_name"),
-                "headline": data.get("commenter_headline") or data.get("author_headline"),
-                "profile_url": data.get("commenter_linkedin_url") or data.get("author_url"),
-                "profile_image": data.get("commenter_image_url") or data.get("author_image"),
-            },
-            "engagement": {
-                "likes": data.get("num_likes", 0),
-                "replies": data.get("num_replies", 0),
-            },
-            "posted_at": data.get("time") or data.get("posted_at"),
-            "source": "professional_network_data_api",
-        }
+    def _normalize_comment(self, data: dict[str, Any]) -> dict[str, Any]:
+        return provider_comment(data, "professional_network_data_api")
 
-    def _normalize_article(self, data: dict) -> dict[str, Any]:
+    def _normalize_article(self, data: dict[str, Any]) -> dict[str, Any]:
         """Normalize article data to consistent format (NEW)."""
         return {
             "id": data.get("article_id") or data.get("id"),

@@ -49,7 +49,7 @@ class LinkedInAnalyticsClient:
     """
 
     API_BASE = "https://api.linkedin.com"
-    API_VERSION = "202506"  # Required version for memberCreatorPostAnalytics
+    API_VERSION = "202611"
 
     def __init__(self, access_token: str, member_urn: str | None = None):
         """
@@ -86,6 +86,7 @@ class LinkedInAnalyticsClient:
             response = self._session.get(
                 f"{self.API_BASE}/v2/userinfo",
                 headers=self._get_headers(),
+                timeout=15,
             )
             if response.ok:
                 data = response.json()
@@ -115,40 +116,25 @@ class LinkedInAnalyticsClient:
         """
         count = min(count, 100)  # API limit
 
-        try:
-            # Use the posts finder to get posts by author
-            response = self._session.get(
-                f"{self.API_BASE}/rest/posts",
-                headers=self._get_headers(),
-                params={
-                    "author": self.member_urn,
-                    "q": "author",
-                    "count": count,
-                    "start": start,
-                    "sortBy": "LAST_MODIFIED",
-                },
-            )
-
-            if response.ok:
-                data = response.json()
-                posts = data.get("elements", [])
-                logger.info(
-                    "Retrieved posts",
-                    count=len(posts),
-                    total=data.get("paging", {}).get("total", len(posts)),
-                )
-                return posts
-            else:
-                logger.error(
-                    "Failed to get posts",
-                    status=response.status_code,
-                    response=response.text[:500],
-                )
-                return []
-
-        except Exception as e:
-            logger.error("Error getting posts", error=str(e))
-            return []
+        params: dict[str, str | int] = {
+            "author": self.member_urn,
+            "q": "author",
+            "count": count,
+            "start": start,
+            "sortBy": "CREATED",
+        }
+        response = self._session.get(
+            f"{self.API_BASE}/rest/posts",
+            headers={**self._get_headers(), "X-RestLi-Method": "FINDER"},
+            params=params,
+            timeout=15,
+        )
+        if response.status_code != 200:
+            raise RuntimeError(f"Post finder failed (HTTP {response.status_code})")
+        posts = response.json().get("elements")
+        if not isinstance(posts, list):
+            raise ValueError("Invalid response from the LinkedIn post finder")
+        return posts
 
     def get_post_analytics(
         self,
@@ -225,19 +211,19 @@ class LinkedInAnalyticsClient:
             logger.error("Error getting post analytics", error=str(e))
             return {}
 
-    def _calculate_engagement_rate(self, analytics: dict) -> float:
+    def _calculate_engagement_rate(self, analytics: dict[str, Any]) -> float:
         """
         Calculate engagement rate from analytics data.
 
         Engagement rate = (reactions + comments + shares) / impressions * 100
         """
-        impressions = analytics.get("totalImpressionCount", 0)
+        impressions = float(analytics.get("totalImpressionCount") or 0)
         if impressions == 0:
             return 0.0
 
-        reactions = analytics.get("reactionCount", 0)
-        comments = analytics.get("commentCount", 0)
-        shares = analytics.get("shareCount", 0)
+        reactions = float(analytics.get("reactionCount") or 0)
+        comments = float(analytics.get("commentCount") or 0)
+        shares = float(analytics.get("shareCount") or 0)
 
         total_engagement = reactions + comments + shares
         return round((total_engagement / impressions) * 100, 2)
@@ -278,7 +264,9 @@ class LinkedInAnalyticsClient:
             }
 
         # Get analytics for filtered posts
-        post_urns = [p.get("id") for p in filtered_posts if p.get("id")]
+        post_urns = [
+            urn for post in filtered_posts if isinstance(urn := post.get("id"), str) and urn
+        ]
         analytics = self.get_post_analytics(post_urns)
 
         # Analyze performance
@@ -288,9 +276,9 @@ class LinkedInAnalyticsClient:
 
     def _filter_posts_by_time(
         self,
-        posts: list[dict],
+        posts: list[dict[str, Any]],
         time_period: TimePeriod,
-    ) -> list[dict]:
+    ) -> list[dict[str, Any]]:
         """Filter posts by time period."""
         if time_period == TimePeriod.ALL_TIME:
             return posts
@@ -318,8 +306,8 @@ class LinkedInAnalyticsClient:
 
     def _compute_performance_metrics(
         self,
-        posts: list[dict],
-        analytics: dict[str, dict],
+        posts: list[dict[str, Any]],
+        analytics: dict[str, dict[str, Any]],
     ) -> dict[str, Any]:
         """Compute performance metrics from posts and analytics."""
         # Aggregate metrics
@@ -330,7 +318,7 @@ class LinkedInAnalyticsClient:
         engagement_rates = []
 
         # Track by content type
-        by_media_type = {
+        by_media_type: dict[str, dict[str, float]] = {
             "text_only": {"count": 0, "impressions": 0, "engagement": 0},
             "image": {"count": 0, "impressions": 0, "engagement": 0},
             "video": {"count": 0, "impressions": 0, "engagement": 0},
@@ -349,7 +337,7 @@ class LinkedInAnalyticsClient:
 
         for post in posts:
             post_urn = post.get("id")
-            post_analytics = analytics.get(post_urn, {})
+            post_analytics = analytics.get(post_urn, {}) if isinstance(post_urn, str) else {}
 
             impressions = post_analytics.get("impressions", 0)
             reactions = post_analytics.get("reactions", 0)
@@ -470,7 +458,7 @@ class LinkedInAnalyticsClient:
             "analysis_timestamp": datetime.now().isoformat(),
         }
 
-    def _get_post_media_type(self, post: dict) -> str:
+    def _get_post_media_type(self, post: dict[str, Any]) -> str:
         """Determine the media type of a post."""
         content = post.get("content", {})
 
@@ -496,7 +484,7 @@ class LinkedInAnalyticsClient:
 
     def get_posting_recommendations(
         self,
-        analysis: dict | None = None,
+        analysis: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """
         Generate posting recommendations based on content performance.
@@ -611,7 +599,7 @@ class LinkedInAnalyticsClient:
         self,
         weeks: int = 4,
         posts_per_week: int = 3,
-        analysis: dict | None = None,
+        analysis: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """
         Generate a content calendar based on performance data.
@@ -717,7 +705,7 @@ class LinkedInAnalyticsClient:
             "generated_at": datetime.now().isoformat(),
         }
 
-    def _generate_content_prompt(self, media_type: str, _analysis: dict) -> str:
+    def _generate_content_prompt(self, media_type: str, _analysis: dict[str, Any]) -> str:
         """Generate a content prompt based on media type and past performance."""
         prompts = {
             "text_only": "Share a thought-provoking insight or ask your network a question",

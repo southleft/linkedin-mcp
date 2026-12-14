@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-13
+
+### Added
+
+- Review DMs and comments in one prioritized inbox with explicit channel coverage, local review status, first-observation tracking and a reply brief.
+- Accept visible observations from an authorized browser host without exporting sessions. Support one-shot and foreground checks with `linkedin-mcp-inbox`.
+- Add an explicit browser sign-in command for direct messaging and separate OAuth read scopes for approved apps.
+
+### Changed
+
+- DM sends and comment creation now require `confirm_send=true`. DM delivery requires a verified existing direct thread. Marking a conversation seen requires `confirm_seen=true`.
+- An unconfirmed official text post no longer triggers a second publication attempt through the legacy client.
+- Use Playwright for the separate browser session. Polls no longer start an interactive sign-in. Restart the server after authentication.
+- Resolve profile and provider settings from the checkout. Fix post and comment discovery, nested replies, missing counts, provider errors and calendar generation. Remove unsupported engagement multipliers.
+
 ## [0.2.0] - 2026-02-03
 
 ### Added

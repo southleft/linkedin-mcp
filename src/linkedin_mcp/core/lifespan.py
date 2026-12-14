@@ -10,9 +10,11 @@ Handles initialization and cleanup of all services including:
 
 import asyncio
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from anyio import CancelScope
 
 from linkedin_mcp.config.settings import Settings, get_settings
 from linkedin_mcp.core.context import AppContext, clear_context, set_context
@@ -22,7 +24,6 @@ from linkedin_mcp.core.logging import configure_logging, get_logger
 if TYPE_CHECKING:
     from apscheduler.schedulers.asyncio import AsyncIOScheduler
     from fastmcp import FastMCP
-    from playwright.async_api import Browser, BrowserContext
     from sqlalchemy.ext.asyncio import AsyncEngine
 
 logger = get_logger(__name__)
@@ -51,7 +52,7 @@ async def init_official_client(settings: Settings) -> Any:
     from linkedin_mcp.services.storage.token_storage import get_official_token
 
     # Priority 1: Check system keychain for token
-    token_data = get_official_token()
+    token_data = get_official_token(include_expired=True)
 
     if token_data:
         if token_data.is_expired:
@@ -72,6 +73,7 @@ async def init_official_client(settings: Settings) -> Any:
         try:
             # Create client with token from keychain
             client = LinkedInOfficialClient(
+                scopes=token_data.scopes,
                 client_id=settings.linkedin.client_id.get_secret_value()
                 if settings.linkedin.client_id else "",
                 client_secret=settings.linkedin.client_secret.get_secret_value()
@@ -80,7 +82,7 @@ async def init_official_client(settings: Settings) -> Any:
 
             # Set the token directly from keychain
             client._access_token = token_data.access_token
-            client._token_expires_at = token_data.expires_at.timestamp()
+            client._token_expires_at = int(token_data.expires_at.timestamp())
 
             logger.info(
                 "Official LinkedIn API client initialized from keychain",
@@ -97,6 +99,8 @@ async def init_official_client(settings: Settings) -> Any:
             # Fall through to legacy file check
 
     # Priority 2: Legacy JSON file fallback
+    if settings.session_cookie_path is None:
+        return None
     token_path = settings.session_cookie_path.parent / "oauth_token.json"
 
     if not token_path.exists():
@@ -155,15 +159,12 @@ async def init_linkedin_client(settings: Settings) -> Any:
     Returns:
         Initialized LinkedInClient wrapper, or None if disabled
     """
-    import os
-
     from linkedin_mcp.services.storage.token_storage import get_unofficial_cookies
 
     # Debug: Log environment variables
     logger.info(
         "LinkedIn unofficial client init - checking config",
         api_enabled=settings.linkedin.api_enabled,
-        email=settings.linkedin.email,
         password_set=settings.linkedin.password is not None,
         cookie_path=str(settings.session_cookie_path),
     )
@@ -234,7 +235,6 @@ async def init_linkedin_client(settings: Settings) -> Any:
     try:
         logger.info(
             "Initializing LinkedIn client with credentials",
-            email=settings.linkedin.email,
             cookie_path=str(settings.session_cookie_path),
         )
 
@@ -267,7 +267,7 @@ async def init_linkedin_client(settings: Settings) -> Any:
 
 
 
-async def init_marketing_client(settings: Settings, official_client: Any) -> Any:
+async def init_marketing_client(_settings: Settings, official_client: Any) -> Any:
     """
     Initialize the LinkedIn Marketing API client for Community Management.
 
@@ -321,7 +321,7 @@ async def init_marketing_client(settings: Settings, official_client: Any) -> Any
         return None
 
 
-async def init_ad_library_client(settings: Settings, official_client: Any) -> Any:
+async def init_ad_library_client(_settings: Settings, official_client: Any) -> Any:
     """
     Initialize the LinkedIn Ad Library API client.
 
@@ -490,16 +490,20 @@ async def init_database(settings: Settings) -> "AsyncEngine | None":
     from sqlalchemy import text
     from sqlalchemy.ext.asyncio import create_async_engine
 
+    url = settings.database.url
+    if url is None:
+        return None
+
     try:
-        logger.info("Initializing database", url=settings.database.url.split("///")[0])
+        logger.info("Initializing database", driver=url.partition(":")[0])
 
         # Ensure data directory exists for SQLite
-        if "sqlite" in settings.database.url:
-            db_path = settings.database.url.split("///")[-1]
+        if "sqlite" in url:
+            db_path = url.split("///")[-1]
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
 
         engine = create_async_engine(
-            settings.database.url,
+            url,
             echo=settings.database.echo,
         )
 
@@ -551,51 +555,65 @@ async def init_scheduler(settings: Settings) -> "AsyncIOScheduler | None":
         return None
 
 
-async def init_browser(settings: Settings) -> tuple["Browser | None", "BrowserContext | None"]:
-    """
-    Initialize Playwright browser for automation fallback.
+async def _close_browser(ctx: AppContext, *, save_state: bool) -> None:
+    """Await every acquired resource in reverse order, even after partial startup."""
+    from linkedin_mcp.services.browser import get_browser_automation, set_browser_automation
 
-    Args:
-        settings: Application settings
-
-    Returns:
-        Tuple of (Browser, BrowserContext) or (None, None)
-    """
-    if not settings.features.browser_fallback:
-        logger.info("Browser fallback disabled by configuration")
-        return None, None
+    automation, ctx.browser_automation = ctx.browser_automation, None
+    context, ctx.browser_context = ctx.browser_context, None
+    browser, ctx.browser = ctx.browser, None
+    driver, ctx.playwright = ctx.playwright, None
+    if automation is not None and get_browser_automation() is automation:
+        set_browser_automation(None)
 
     try:
-        from playwright.async_api import async_playwright
+        async with AsyncExitStack() as cleanup:
+            if driver:
+                cleanup.push_async_callback(driver.stop)
+            if browser:
+                cleanup.push_async_callback(browser.close)
+            if context:
+                cleanup.push_async_callback(context.close)
+            if automation:
+                cleanup.push_async_callback(automation.close)
+            if context and save_state and ctx.settings.browser.user_data_dir:
+                from linkedin_mcp.services.linkedin.headless_scraper import save_storage_state
 
-        logger.info("Initializing browser automation")
+                await save_storage_state(context, ctx.settings.browser.user_data_dir / "state.json")
+    except Exception as exc:
+        logger.warning("Error cleaning up profile browser", error_type=type(exc).__name__)
 
-        # Ensure user data directory exists
-        settings.browser.user_data_dir.mkdir(parents=True, exist_ok=True)
 
-        playwright = await async_playwright().start()
+async def init_browser(ctx: AppContext) -> None:
+    """Attach resources as acquired so cancellation during concurrent startup is safe."""
+    if not ctx.settings.features.browser_fallback:
+        logger.info("Browser fallback disabled by configuration")
+        return
 
-        browser = await playwright.chromium.launch(
-            headless=settings.browser.headless,
-            slow_mo=settings.browser.slowmo,
+    from playwright.async_api import async_playwright
+
+    from linkedin_mcp.services.browser import BrowserAutomation, set_browser_automation
+
+    settings = ctx.settings.browser
+    state_path = settings.user_data_dir / "state.json" if settings.user_data_dir else None
+    try:
+        ctx.playwright = await async_playwright().start()
+        ctx.browser = await ctx.playwright.chromium.launch(
+            headless=settings.headless,
+            slow_mo=settings.slowmo,
         )
-
-        context = await browser.new_context(
-            viewport={
-                "width": settings.browser.viewport_width,
-                "height": settings.browser.viewport_height,
-            },
-            storage_state=str(settings.browser.user_data_dir / "state.json")
-            if (settings.browser.user_data_dir / "state.json").exists()
-            else None,
+        ctx.browser_context = await ctx.browser.new_context(
+            viewport={"width": settings.viewport_width, "height": settings.viewport_height},
+            storage_state=str(state_path) if state_path and state_path.is_file() else None,
         )
-
-        logger.info("Browser automation initialized successfully")
-        return browser, context
-
-    except Exception as e:
-        logger.error("Failed to initialize browser", error=str(e))
-        return None, None
+        ctx.browser_automation = BrowserAutomation(browser=ctx.browser, context=ctx.browser_context)
+        await ctx.browser_automation.initialize()
+        set_browser_automation(ctx.browser_automation)
+        logger.info("Browser automation initialized for profile scraping")
+    except BaseException:
+        with CancelScope(shield=True):
+            await _close_browser(ctx, save_state=False)
+        raise
 
 
 async def init_data_provider(
@@ -634,7 +652,7 @@ async def init_data_provider(
     from linkedin_mcp.services.storage.token_storage import get_unofficial_cookies
 
     # Get cookies for fallback clients
-    cookies = get_unofficial_cookies()
+    cookies = get_unofficial_cookies() if settings.linkedin.api_enabled else None
 
     # Allow initialization if any data source is available
     if not cookies and not primary_client and not marketing_client and not fresh_data_client and not pnd_client:
@@ -654,14 +672,10 @@ async def init_data_provider(
             if cookies.jsessionid:
                 cookie_dict["JSESSIONID"] = cookies.jsessionid
 
-        # Get the underlying linkedin-api client if available
-        underlying_client = None
-        if primary_client and hasattr(primary_client, "_client"):
-            underlying_client = primary_client._client
-
+        # The provider awaits methods on our async wrapper.
         # Create data provider with full fallback chain (ordered by reliability)
         provider = LinkedInDataProvider(
-            primary_client=underlying_client,
+            primary_client=primary_client,
             marketing_client=marketing_client,
             fresh_data_client=fresh_data_client,
             pnd_client=pnd_client,
@@ -679,7 +693,7 @@ async def init_data_provider(
             marketing=marketing_client is not None,
             enhanced_enabled=settings.features.browser_fallback,
             headless_enabled=settings.features.browser_fallback,
-            primary=underlying_client is not None,
+            primary=primary_client is not None,
             cookies_available=bool(cookie_dict),
             fallback_order=["pnd", "fresh_data", "enhanced", "headless", "primary"],
         )
@@ -707,24 +721,18 @@ async def shutdown_services(ctx: AppContext) -> None:
     # Stop scheduler
     if ctx.scheduler and ctx.scheduler.running:
         logger.debug("Stopping scheduler")
-        ctx.scheduler.shutdown(wait=False)
-
-    # Close browser
-    if ctx.browser_context:
-        logger.debug("Saving browser state")
         try:
-            state_path = ctx.settings.browser.user_data_dir / "state.json"
-            await ctx.browser_context.storage_state(path=str(state_path))
-            await ctx.browser_context.close()
-        except Exception as e:
-            logger.warning("Error saving browser state", error=str(e))
+            ctx.scheduler.shutdown(wait=False)
+        except Exception as exc:
+            logger.warning("Error stopping scheduler", error_type=type(exc).__name__)
 
-    if ctx.browser:
-        logger.debug("Closing browser")
-        try:
-            await ctx.browser.close()
-        except Exception as e:
-            logger.warning("Error closing browser", error=str(e))
+    async with ctx.messaging_lock:
+        if ctx.messaging_client:
+            with suppress(Exception):
+                await ctx.messaging_client.close()
+            ctx.messaging_client = None
+
+    await _close_browser(ctx, save_state=True)
 
     # Close database
     if ctx.db_engine:
@@ -786,7 +794,7 @@ async def shutdown_services(ctx: AppContext) -> None:
 
 
 @asynccontextmanager
-async def lifespan(server: "FastMCP") -> AsyncGenerator[AppContext, None]:
+async def lifespan(_server: "FastMCP") -> AsyncGenerator[AppContext, None]:
     """
     Server lifespan context manager.
 
@@ -819,7 +827,7 @@ async def lifespan(server: "FastMCP") -> AsyncGenerator[AppContext, None]:
         fresh_data_task = asyncio.create_task(init_fresh_data_client(settings))  # FALLBACK
         db_task = asyncio.create_task(init_database(settings))
         scheduler_task = asyncio.create_task(init_scheduler(settings))
-        browser_task = asyncio.create_task(init_browser(settings))
+        browser_task = asyncio.create_task(init_browser(ctx))
 
         # Wait for all initializations
         results = await asyncio.gather(
@@ -845,7 +853,7 @@ async def lifespan(server: "FastMCP") -> AsyncGenerator[AppContext, None]:
         ) = results
 
         # Handle Official LinkedIn client (preferred for basic profile)
-        if isinstance(official_result, Exception):
+        if isinstance(official_result, BaseException):
             logger.warning(
                 "Official LinkedIn API initialization failed",
                 error=str(official_result),
@@ -854,7 +862,7 @@ async def lifespan(server: "FastMCP") -> AsyncGenerator[AppContext, None]:
             ctx.official_client = official_result
 
         # Handle LinkedIn client (optional - server can run without auth for testing)
-        if isinstance(linkedin_result, Exception):
+        if isinstance(linkedin_result, BaseException):
             logger.warning(
                 "LinkedIn authentication failed - some tools will be unavailable",
                 error=str(linkedin_result),
@@ -864,7 +872,7 @@ async def lifespan(server: "FastMCP") -> AsyncGenerator[AppContext, None]:
 
         # Handle Professional Network Data API client (RapidAPI) - PRIMARY
         pnd_client = None
-        if isinstance(pnd_result, Exception):
+        if isinstance(pnd_result, BaseException):
             logger.warning(
                 "Professional Network Data API initialization failed",
                 error=str(pnd_result),
@@ -875,7 +883,7 @@ async def lifespan(server: "FastMCP") -> AsyncGenerator[AppContext, None]:
 
         # Handle Fresh Data API client (RapidAPI) - FALLBACK
         fresh_data_client = None
-        if isinstance(fresh_data_result, Exception):
+        if isinstance(fresh_data_result, BaseException):
             logger.warning(
                 "Fresh Data API initialization failed",
                 error=str(fresh_data_result),
@@ -885,32 +893,25 @@ async def lifespan(server: "FastMCP") -> AsyncGenerator[AppContext, None]:
             ctx.fresh_data_client = fresh_data_result
 
         # Handle database (optional but recommended)
-        if isinstance(db_result, Exception):
+        if isinstance(db_result, BaseException):
             logger.warning("Database initialization failed", error=str(db_result))
         else:
             ctx.db_engine = db_result
 
         # Handle scheduler (optional)
-        if isinstance(scheduler_result, Exception):
+        if isinstance(scheduler_result, BaseException):
             logger.warning("Scheduler initialization failed", error=str(scheduler_result))
         else:
             ctx.scheduler = scheduler_result
 
+        # Propagate cancellation after retaining successful resources for cleanup.
+        for result in results:
+            if isinstance(result, BaseException) and not isinstance(result, Exception):
+                raise result
+
         # Handle browser (optional)
         if isinstance(browser_result, Exception):
-            logger.warning("Browser initialization failed", error=str(browser_result))
-        elif browser_result != (None, None):
-            ctx.browser, ctx.browser_context = browser_result
-
-            # Initialize BrowserAutomation wrapper for profile scraping
-            from linkedin_mcp.services.browser import BrowserAutomation, set_browser_automation
-            automation = BrowserAutomation(
-                browser=ctx.browser,
-                context=ctx.browser_context,
-            )
-            await automation.initialize()
-            set_browser_automation(automation)
-            logger.info("Browser automation initialized for profile scraping")
+            logger.warning("Browser initialization failed", error_type=type(browser_result).__name__)
 
         # Initialize Marketing API client (depends on official client for OAuth token)
         marketing_client = None
@@ -974,6 +975,9 @@ async def lifespan(server: "FastMCP") -> AsyncGenerator[AppContext, None]:
 
     finally:
         # Cleanup on shutdown
-        await shutdown_services(ctx)
-        clear_context()
+        with CancelScope(shield=True):
+            try:
+                await shutdown_services(ctx)
+            finally:
+                clear_context()
         logger.info("LinkedIn MCP Server stopped")

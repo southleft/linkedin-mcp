@@ -14,7 +14,6 @@ Features:
 Requires Ad Library API approval from LinkedIn Developer Portal.
 """
 
-from datetime import datetime
 from typing import Any
 
 import httpx
@@ -312,7 +311,7 @@ class LinkedInAdLibraryClient:
     # Helper Methods
     # =========================================================================
 
-    def _normalize_ad(self, data: dict) -> dict[str, Any]:
+    def _normalize_ad(self, data: dict[str, Any]) -> dict[str, Any]:
         """
         Normalize ad data to a consistent format.
 

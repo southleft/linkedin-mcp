@@ -542,7 +542,7 @@ def get_browser_automation() -> BrowserAutomation | None:
     return _browser_automation
 
 
-def set_browser_automation(automation: BrowserAutomation) -> None:
+def set_browser_automation(automation: BrowserAutomation | None) -> None:
     """Set the browser automation instance."""
     global _browser_automation
     _browser_automation = automation

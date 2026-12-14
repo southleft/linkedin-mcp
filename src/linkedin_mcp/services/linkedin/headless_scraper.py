@@ -1,316 +1,135 @@
-"""
-Headless LinkedIn scraper using Patchright/Playwright.
-
-Provides background browser automation for LinkedIn data access
-when API-based methods are blocked. Works completely in background
-without any visible browser window.
-
-Uses Patchright (undetected Playwright fork) when available,
-falls back to standard Playwright with stealth configuration.
-"""
+"""Playwright browser transport with an explicit, local LinkedIn sign-in."""
 
 import asyncio
 import json
 import random
+from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from tempfile import NamedTemporaryFile
+from types import TracebackType
+from typing import TYPE_CHECKING, Any, Self
+from urllib.parse import urlsplit
 
-from linkedin_mcp.core.exceptions import (
-    BrowserAutomationError,
-    LinkedInAPIError,
-    LinkedInAuthError,
-)
+from playwright.async_api import Browser, BrowserContext, Page, Playwright, async_playwright
+
+from linkedin_mcp.core.exceptions import BrowserAutomationError, LinkedInAuthError
 from linkedin_mcp.core.logging import get_logger
+
+if TYPE_CHECKING:
+    # Playwright does not re-export the add_cookies input type in its public API.
+    from playwright._impl._api_structures import SetCookieParam
 
 logger = get_logger(__name__)
 
-# Try to import Patchright (most undetectable)
-try:
-    from patchright.async_api import async_playwright
-    USING_PATCHRIGHT = True
-    logger.info("Patchright available for undetected browser automation")
-except ImportError:
-    USING_PATCHRIGHT = False
-    try:
-        from playwright.async_api import async_playwright
-        logger.warning(
-            "Patchright not available, using Playwright",
-            install_cmd="pip install patchright && patchright install chrome",
-        )
-    except ImportError:
-        async_playwright = None
-        logger.warning("No browser automation available")
 
-# Stealth JavaScript to inject when using standard Playwright
-STEALTH_SCRIPTS = """
-// Hide webdriver flag
-Object.defineProperty(navigator, 'webdriver', {
-    get: () => undefined,
-    configurable: true
-});
+def _on_feed(url: str) -> bool:
+    location = urlsplit(url)
+    return (
+        location.scheme == "https"
+        and location.netloc == "www.linkedin.com"
+        and location.path.rstrip("/") in {"/feed", "/feed/foryou", "/feed/following"}
+    )
 
-// Mock plugins array
-Object.defineProperty(navigator, 'plugins', {
-    get: () => {
-        const plugins = [
-            { name: 'Chrome PDF Plugin', filename: 'internal-pdf-viewer' },
-            { name: 'Chrome PDF Viewer', filename: 'mhjfbmdgcfjbbpaeojofohoefgiehjai' },
-            { name: 'Native Client', filename: 'internal-nacl-plugin' }
-        ];
-        plugins.item = (i) => plugins[i];
-        plugins.namedItem = (n) => plugins.find(p => p.name === n);
-        plugins.refresh = () => {};
-        return plugins;
-    }
-});
 
-// Mock languages
-Object.defineProperty(navigator, 'languages', {
-    get: () => ['en-US', 'en']
-});
-
-// Mock permissions query
-const originalQuery = window.navigator.permissions.query;
-window.navigator.permissions.query = (parameters) => (
-    parameters.name === 'notifications' ?
-        Promise.resolve({ state: Notification.permission }) :
-        originalQuery(parameters)
-);
-
-// Chrome runtime mock
-window.chrome = {
-    runtime: {},
-    loadTimes: function() {},
-    csi: function() {},
-    app: {}
-};
-"""
+async def save_storage_state(context: BrowserContext, destination: Path) -> None:
+    """Atomically replace sensitive Playwright data with an owner-only file."""
+    state = await context.storage_state()
+    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with NamedTemporaryFile(mode="w", dir=destination.parent, delete=False) as temp:
+        path = Path(temp.name)
+        try:
+            json.dump(state, temp)
+            temp.close()
+            path.replace(destination)
+        finally:
+            path.unlink(missing_ok=True)
 
 
 class HeadlessLinkedInScraper:
-    """
-    Headless LinkedIn scraper for background data extraction.
+    """Only the explicit login command may open a visible window or save a login."""
 
-    This scraper works completely in the background without any
-    visible browser window. It uses Patchright (if available) or
-    Playwright with stealth configuration for anti-detection.
-
-    Features:
-    - Completely headless operation (no visible window)
-    - Session cookie authentication
-    - Human-like interaction patterns
-    - Automatic session persistence
-    - Profile, feed, and search scraping
-    """
-
-    # Default persistent session directory
     DEFAULT_SESSION_DIR = Path.home() / ".linkedin-mcp" / "browser-session"
 
     def __init__(
         self,
         session_dir: str | Path | None = None,
         headless: bool = True,
-    ):
-        """
-        Initialize headless scraper.
-
-        Args:
-            session_dir: Directory for browser session data (default: ~/.linkedin-mcp/browser-session/)
-            headless: Run in headless mode (set False for interactive login)
-        """
+        *,
+        interactive: bool = False,
+        persist_session: bool = True,
+    ) -> None:
         self.session_dir = Path(session_dir) if session_dir else self.DEFAULT_SESSION_DIR
-        self.session_dir.mkdir(parents=True, exist_ok=True)
         self.headless = headless
-
-        self._playwright = None
-        self._browser = None
-        self._context = None
-        self._page = None
+        self.interactive = interactive
+        self.persist_session = persist_session
+        self._playwright: Playwright | None = None
+        self._browser: Browser | None = None
+        self._context: BrowserContext | None = None
+        self._page: Page | None = None
         self._initialized = False
         self._authenticated = False
 
-    async def initialize(self, headless: bool | None = None) -> None:
-        """Initialize the browser with stealth configuration.
+    @property
+    def page(self) -> Page:
+        if self._page is None:
+            raise BrowserAutomationError("LinkedIn browser page is not initialized")
+        return self._page
 
-        Args:
-            headless: Override the instance headless setting (used for interactive login).
-        """
+    @property
+    def context(self) -> BrowserContext:
+        if self._context is None:
+            raise BrowserAutomationError("LinkedIn browser context is not initialized")
+        return self._context
+
+    @property
+    def session_path(self) -> Path:
+        return self.session_dir / "session.json"
+
+    async def initialize(self, headless: bool | None = None) -> None:
+        """Use an isolated context, never a running Chrome profile."""
         if self._initialized:
             return
-
-        if async_playwright is None:
-            raise BrowserAutomationError(
-                "No browser automation library available",
-                details={"install_cmd": "pip install playwright && playwright install chromium"},
-            )
-
-        use_headless = headless if headless is not None else self.headless
-        self._playwright = await async_playwright().start()
-        storage_state = self.session_dir / "session.json"
-
-        if USING_PATCHRIGHT:
-            # Patchright with persistent context (most undetectable)
-            args = [
-                "--disable-blink-features=AutomationControlled",
-                "--disable-dev-shm-usage",
-                "--no-sandbox",
-            ]
-            if use_headless:
-                args.append("--headless=new")
-
-            self._context = await self._playwright.chromium.launch_persistent_context(
-                user_data_dir=str(self.session_dir),
-                channel="chrome",
-                headless=False,  # Controlled via --headless=new arg
-                args=args,
-                no_viewport=False,
-                viewport={"width": 1920, "height": 1080},
-                locale="en-US",
-                timezone_id="America/New_York",
-            )
-            logger.info("Initialized Patchright", headless=use_headless)
-        else:
-            # Standard Playwright with stealth scripts
+        try:
+            self._playwright = await async_playwright().start()
             self._browser = await self._playwright.chromium.launch(
-                headless=use_headless,
-                args=[
-                    "--disable-blink-features=AutomationControlled",
-                    "--disable-dev-shm-usage",
-                    "--no-sandbox",
-                    "--disable-setuid-sandbox",
-                    "--disable-infobars",
-                ],
+                headless=self.headless if headless is None else headless,
             )
-
+            saved = self.persist_session and self.session_path.is_file() and not self.interactive
             self._context = await self._browser.new_context(
-                viewport={"width": 1920, "height": 1080},
-                user_agent=(
-                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/131.0.0.0 Safari/537.36"
-                ),
-                locale="en-US",
-                timezone_id="America/New_York",
-                storage_state=str(storage_state) if storage_state.exists() else None,
+                viewport={"width": 1440, "height": 900},
+                storage_state=str(self.session_path) if saved else None,
             )
-
-            await self._context.add_init_script(STEALTH_SCRIPTS)
-            logger.info("Initialized Playwright", headless=use_headless)
-
-        pages = self._context.pages
-        self._page = pages[0] if pages else await self._context.new_page()
-
-        self._initialized = True
-        logger.info("Headless LinkedIn scraper initialized")
+            self._page = await self._context.new_page()
+            self._initialized = True
+        except BaseException:
+            await self.close()
+            raise
 
     async def ensure_authenticated(self) -> bool:
-        """Ensure the browser session is authenticated with LinkedIn.
-
-        Checks the current session by navigating to LinkedIn. If the session
-        is expired or missing, launches a VISIBLE browser window for the user
-        to log in interactively. Saves the session to disk after successful login.
-
-        Returns:
-            True if authenticated.
-
-        Raises:
-            BrowserAutomationError: If authentication cannot be completed.
-        """
+        """Verify a saved session, failing promptly on login walls or checkpoints."""
         if self._authenticated:
             return True
 
-        if not self._initialized:
+        if self.interactive:
+            await self.initialize(headless=False)
+            await self.page.goto(
+                "https://www.linkedin.com/login", wait_until="domcontentloaded", timeout=30000
+            )
+            await self.page.wait_for_url(_on_feed, wait_until="domcontentloaded", timeout=180000)
+        else:
+            if not self._initialized and not self.session_path.is_file():
+                raise LinkedInAuthError("Sign in using linkedin-mcp-auth browser")
             await self.initialize()
-
-        # Try navigating to LinkedIn to check if we're logged in
-        logger.info("Checking LinkedIn authentication status")
-        try:
-            await self._page.goto(
-                "https://www.linkedin.com/feed/",
-                wait_until="domcontentloaded",
-                timeout=20000,
+            response = await self.page.goto(
+                "https://www.linkedin.com/feed/", wait_until="domcontentloaded", timeout=20000
             )
-        except Exception as e:
-            logger.warning("Navigation failed during auth check", error=str(e))
-
-        current_url = self._page.url
-        is_logged_in = (
-            "linkedin.com" in current_url
-            and "login" not in current_url.lower()
-            and "authwall" not in current_url.lower()
-            and "uas" not in current_url.lower()
-        )
-
-        if is_logged_in:
-            logger.info("LinkedIn session is active")
-            await self._save_session()
-            self._authenticated = True
-            return True
-
-        # Session expired — need interactive login
-        logger.warning("LinkedIn session expired, interactive login required")
-
-        # Close current browser and relaunch VISIBLE for login
-        await self.close()
-        self._initialized = False
-        self._authenticated = False
-
-        await self.initialize(headless=False)
-
-        await self._page.goto(
-            "https://www.linkedin.com/login",
-            wait_until="domcontentloaded",
-            timeout=20000,
-        )
-
-        logger.info(
-            "Waiting for LinkedIn login — please log in to the browser window that just opened"
-        )
-
-        # Wait for the user to complete login (up to 3 minutes)
-        # After successful login, LinkedIn redirects to /feed/
-        try:
-            await self._page.wait_for_url(
-                "**/feed/**",
-                timeout=180000,  # 3 minutes
-            )
-        except Exception:
-            # Check if they ended up somewhere else on LinkedIn (still logged in)
-            current_url = self._page.url
-            if "linkedin.com" in current_url and "login" not in current_url.lower():
-                logger.info("Login detected via URL change")
-            else:
-                raise BrowserAutomationError(
-                    "LinkedIn login timed out. Please try again.",
-                    details={"current_url": current_url},
-                )
-
-        logger.info("LinkedIn login successful")
-        await self._save_session()
-
-        # Close visible browser, relaunch headless with saved session
-        await self.close()
-        self._initialized = False
-
-        await self.initialize(headless=True)
+            if not response or not response.ok:
+                raise BrowserAutomationError("Could not check LinkedIn session")
+        if not _on_feed(self.page.url):
+            raise LinkedInAuthError("Session expired or challenged. Run linkedin-mcp-auth browser")
+        if self.interactive and self.persist_session:
+            await save_storage_state(self.context, self.session_path)
         self._authenticated = True
-
-        # Navigate to feed to confirm session works headlessly
-        await self._page.goto(
-            "https://www.linkedin.com/feed/",
-            wait_until="domcontentloaded",
-            timeout=20000,
-        )
-
-        current_url = self._page.url
-        if "login" in current_url.lower() or "authwall" in current_url.lower():
-            raise BrowserAutomationError(
-                "Session did not persist after login. Please try again.",
-                details={"url": current_url},
-            )
-
-        logger.info("Headless session confirmed after login")
-        await self._save_session()
         return True
 
     async def set_cookies(
@@ -328,7 +147,7 @@ class HeadlessLinkedInScraper:
         if not self._initialized:
             await self.initialize()
 
-        cookies = [
+        cookies: list[SetCookieParam] = [
             {
                 "name": "li_at",
                 "value": li_at,
@@ -342,14 +161,16 @@ class HeadlessLinkedInScraper:
         if jsessionid:
             # JSESSIONID needs quotes in value
             jsessionid_value = jsessionid if jsessionid.startswith('"') else f'"{jsessionid}"'
-            cookies.append({
-                "name": "JSESSIONID",
-                "value": jsessionid_value,
-                "domain": ".linkedin.com",
-                "path": "/",
-            })
+            cookies.append(
+                {
+                    "name": "JSESSIONID",
+                    "value": jsessionid_value,
+                    "domain": ".linkedin.com",
+                    "path": "/",
+                }
+            )
 
-        await self._context.add_cookies(cookies)
+        await self.context.add_cookies(cookies)
         logger.info("LinkedIn cookies configured")
 
     async def _human_delay(
@@ -365,52 +186,34 @@ class HeadlessLinkedInScraper:
         """Scroll page in human-like manner."""
         for _ in range(times):
             scroll_amount = random.randint(200, 600)
-            await self._page.evaluate(f"window.scrollBy(0, {scroll_amount})")
+            await self.page.evaluate(f"window.scrollBy(0, {scroll_amount})")
             await self._human_delay(300, 800)
 
-    async def _save_session(self) -> None:
-        """Save browser session state."""
-        if self._context:
-            try:
-                storage_path = self.session_dir / "session.json"
-                await self._context.storage_state(path=str(storage_path))
-                logger.debug("Browser session saved")
-            except Exception as e:
-                logger.warning("Failed to save session", error=str(e))
-
     async def close(self) -> None:
-        """Close browser and save session."""
-        await self._save_session()
-
-        if self._context:
-            try:
-                await self._context.close()
-            except Exception:
-                pass
-
-        if self._browser:
-            try:
-                await self._browser.close()
-            except Exception:
-                pass
-
-        if self._playwright:
-            try:
-                await self._playwright.stop()
-            except Exception:
-                pass
-
-        self._context = None
-        self._browser = None
-        self._page = None
+        """Do not overwrite the last known good login during cleanup."""
+        self._authenticated = False
         self._initialized = False
-        logger.info("Headless scraper closed")
+        if self._context:
+            with suppress(Exception):
+                await self._context.close()
+        if self._browser:
+            with suppress(Exception):
+                await self._browser.close()
+        if self._playwright:
+            with suppress(Exception):
+                await self._playwright.stop()
+        self._playwright = self._context = self._browser = self._page = None
 
-    async def __aenter__(self):
+    async def __aenter__(self) -> Self:
         await self.initialize()
         return self
 
-    async def __aexit__(self, *args):
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
         await self.close()
 
     # =========================================================================
@@ -420,15 +223,14 @@ class HeadlessLinkedInScraper:
     async def api_fetch(
         self,
         url: str,
-        headers: dict | None = None,
+        headers: dict[str, str] | None = None,
         method: str = "GET",
-        body: dict | None = None,
-    ) -> dict:
+        body: dict[str, object] | None = None,
+    ) -> dict[str, object]:
         """Make an API call through the browser context.
 
         Uses page.evaluate() to make fetch() calls from within the authenticated
-        browser session. This bypasses all TLS/bot detection since the request
-        originates from a real browser with real cookies.
+        browser session. Never automatically retry writes.
 
         Args:
             url: Full URL or path (e.g., '/voyager/api/me')
@@ -445,20 +247,13 @@ class HeadlessLinkedInScraper:
         # Ensure browser is initialized and authenticated
         await self.ensure_authenticated()
 
-        # Ensure we are on linkedin.com so cookies are sent
-        current_url = self._page.url
-        if not current_url or "linkedin.com" not in current_url:
-            logger.debug("Navigating to LinkedIn feed for cookie context")
-            await self._page.goto(
-                "https://www.linkedin.com/feed/",
-                wait_until="domcontentloaded",
-                timeout=30000,
-            )
-            await self._human_delay(1000, 2000)
-
-        # Convert relative paths to full URLs
         if url.startswith("/"):
             url = f"https://www.linkedin.com{url}"
+        if any(
+            urlsplit(u).scheme != "https" or urlsplit(u).netloc != "www.linkedin.com"
+            for u in (self.page.url, url)
+        ):
+            raise BrowserAutomationError("Expected a LinkedIn page and endpoint")
 
         extra_headers = headers or {}
 
@@ -479,7 +274,9 @@ class HeadlessLinkedInScraper:
                     const fetchOpts = {
                         method: config.method,
                         headers,
-                        credentials: 'include'
+                        credentials: 'include',
+                        redirect: 'error',
+                        signal: AbortSignal.timeout(20000)
                     };
                     if (config.body) {
                         fetchOpts.body = JSON.stringify(config.body);
@@ -515,55 +312,26 @@ class HeadlessLinkedInScraper:
         if body is not None:
             config["body"] = body
 
-        result = await self._page.evaluate(js_function, config)
-
-        # Handle network-level errors
-        if result.get("error"):
-            raise BrowserAutomationError(
-                f"Browser fetch failed: {result['error']}",
-                details={"url": url, "method": method},
-            )
+        try:
+            result = await self.page.evaluate(js_function, config)
+        except Exception:
+            raise BrowserAutomationError("LinkedIn browser request failed") from None
+        if not isinstance(result, dict):
+            raise BrowserAutomationError("Malformed LinkedIn response")
 
         status = result.get("status", 0)
-
-        # Handle auth errors with one retry after re-navigating
-        if status in (401, 403):
-            logger.warning(
-                "Auth error from browser fetch, retrying after navigation",
-                status=status,
-                url=url,
-            )
-            await self._page.goto(
-                "https://www.linkedin.com/feed/",
-                wait_until="domcontentloaded",
-                timeout=30000,
-            )
-            await self._human_delay(1500, 3000)
-
-            # Check if we got redirected to login — trigger re-authentication
-            if "login" in self._page.url.lower() or "authwall" in self._page.url.lower():
-                logger.warning("Session expired during API call, triggering re-authentication")
-                self._authenticated = False
-                await self.ensure_authenticated()
-
-            # Retry the fetch once
-            result = await self._page.evaluate(js_function, config)
-
-            status = result.get("status", 0)
-            if not result.get("ok"):
-                raise BrowserAutomationError(
-                    f"Browser fetch failed after retry with status {status}",
-                    details={"url": url, "method": method},
-                )
-
-        # Handle other HTTP errors
+        if status == 401:
+            self._authenticated = False
+            raise LinkedInAuthError("Session expired. Run linkedin-mcp-auth browser")
         if not result.get("ok"):
             raise BrowserAutomationError(
                 f"Browser fetch returned status {status}",
-                details={"url": url, "method": method, "status": status},
+                details={"method": method, "status": status},
             )
-
-        return result.get("data", {})
+        data = result.get("data")
+        if not isinstance(data, dict) or "_raw" in data:
+            raise BrowserAutomationError("LinkedIn did not return the expected JSON object")
+        return data
 
     # =========================================================================
     # Profile Methods
@@ -587,19 +355,19 @@ class HeadlessLinkedInScraper:
         logger.info("Scraping profile", public_id=public_id)
 
         await self._human_delay(1000, 2000)
-        await self._page.goto(url, wait_until="networkidle", timeout=30000)
+        await self.page.goto(url, wait_until="networkidle", timeout=30000)
         await self._human_delay(1500, 3000)
         await self._scroll_naturally(2)
 
         # Check if we got redirected to login
-        if "login" in self._page.url.lower() or "authwall" in self._page.url.lower():
+        if "login" in self.page.url.lower() or "authwall" in self.page.url.lower():
             raise LinkedInAuthError(
                 "Session expired - redirected to login page",
                 details={"suggestion": "Refresh cookies with linkedin-mcp-auth extract-cookies"},
             )
 
         # Extract profile data from page
-        profile = await self._page.evaluate("""
+        profile = await self.page.evaluate("""
             () => {
                 const data = {};
 
@@ -653,8 +421,6 @@ class HeadlessLinkedInScraper:
             }
         """)
 
-        await self._save_session()
-
         return {"success": True, "profile": profile, "source": "headless_scraper"}
 
     # =========================================================================
@@ -684,7 +450,7 @@ class HeadlessLinkedInScraper:
             await self.initialize()
 
         # Build search URL
-        params = ["searchId=", f"origin=GLOBAL_SEARCH_HEADER"]
+        params = ["searchId=", "origin=GLOBAL_SEARCH_HEADER"]
         if keywords:
             params.append(f"keywords={keywords}")
         if keyword_title:
@@ -697,14 +463,14 @@ class HeadlessLinkedInScraper:
         logger.info("Searching people", keywords=keywords, limit=limit)
 
         await self._human_delay()
-        await self._page.goto(search_url, wait_until="networkidle", timeout=30000)
+        await self.page.goto(search_url, wait_until="networkidle", timeout=30000)
         await self._human_delay(2000, 4000)
 
         # Check for login redirect
-        if "login" in self._page.url.lower():
+        if "login" in self.page.url.lower():
             raise LinkedInAuthError("Session expired - redirected to login")
 
-        results = []
+        results: list[dict[str, str]] = []
         pages_scraped = 0
         max_pages = min(limit // 10 + 1, 5)  # Max 5 pages
 
@@ -713,7 +479,7 @@ class HeadlessLinkedInScraper:
             await self._human_delay(1000, 2000)
 
             # Extract results from current page
-            page_results = await self._page.evaluate("""
+            page_results = await self.page.evaluate("""
                 () => {
                     const results = [];
                     const items = document.querySelectorAll('.reusable-search__result-container');
@@ -756,7 +522,7 @@ class HeadlessLinkedInScraper:
                 break
 
             # Try to go to next page
-            next_button = await self._page.query_selector('button[aria-label="Next"]')
+            next_button = await self.page.query_selector('button[aria-label="Next"]')
             if next_button:
                 try:
                     await next_button.click()
@@ -765,8 +531,6 @@ class HeadlessLinkedInScraper:
                     break
             else:
                 break
-
-        await self._save_session()
 
         return results[:limit]
 
@@ -790,7 +554,7 @@ class HeadlessLinkedInScraper:
         logger.info("Scraping feed", limit=limit)
 
         await self._human_delay()
-        await self._page.goto(
+        await self.page.goto(
             "https://www.linkedin.com/feed/",
             wait_until="networkidle",
             timeout=30000,
@@ -798,10 +562,10 @@ class HeadlessLinkedInScraper:
         await self._human_delay(2000, 4000)
 
         # Check for login redirect
-        if "login" in self._page.url.lower():
+        if "login" in self.page.url.lower():
             raise LinkedInAuthError("Session expired - redirected to login")
 
-        posts = []
+        posts: list[dict[str, str | int]] = []
         scroll_attempts = 0
         max_scrolls = min(limit // 3 + 2, 15)
 
@@ -810,7 +574,7 @@ class HeadlessLinkedInScraper:
             await self._human_delay(1500, 3000)
 
             # Extract posts
-            page_posts = await self._page.evaluate("""
+            page_posts = await self.page.evaluate("""
                 () => {
                     const posts = [];
                     const items = document.querySelectorAll('.feed-shared-update-v2');
@@ -853,8 +617,6 @@ class HeadlessLinkedInScraper:
 
             scroll_attempts += 1
 
-        await self._save_session()
-
         return posts[:limit]
 
     # =========================================================================
@@ -877,7 +639,7 @@ class HeadlessLinkedInScraper:
         logger.info("Scraping connections", limit=limit)
 
         await self._human_delay()
-        await self._page.goto(
+        await self.page.goto(
             "https://www.linkedin.com/mynetwork/invite-connect/connections/",
             wait_until="networkidle",
             timeout=30000,
@@ -885,10 +647,10 @@ class HeadlessLinkedInScraper:
         await self._human_delay(2000, 4000)
 
         # Check for login redirect
-        if "login" in self._page.url.lower():
+        if "login" in self.page.url.lower():
             raise LinkedInAuthError("Session expired - redirected to login")
 
-        connections = []
+        connections: list[dict[str, str]] = []
         scroll_attempts = 0
         max_scrolls = min(limit // 10 + 2, 20)
 
@@ -897,7 +659,7 @@ class HeadlessLinkedInScraper:
             await self._human_delay(1000, 2000)
 
             # Extract connections
-            page_connections = await self._page.evaluate("""
+            page_connections = await self.page.evaluate("""
                 () => {
                     const connections = [];
                     const items = document.querySelectorAll('.mn-connection-card');
@@ -936,14 +698,13 @@ class HeadlessLinkedInScraper:
 
             scroll_attempts += 1
 
-        await self._save_session()
-
         return connections[:limit]
 
 
 # =============================================================================
 # Factory function
 # =============================================================================
+
 
 async def create_headless_scraper(
     li_at: str,

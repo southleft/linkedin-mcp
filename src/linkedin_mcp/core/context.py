@@ -4,17 +4,23 @@ Application context for dependency injection.
 Provides a centralized container for all services and shared state.
 """
 
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from anyio import CancelScope
+
 if TYPE_CHECKING:
     from apscheduler.schedulers.asyncio import AsyncIOScheduler
-    from linkedin_api import Linkedin
-    from playwright.async_api import Browser, BrowserContext
+    from playwright.async_api import Browser, BrowserContext, Playwright
     from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
     from linkedin_mcp.config.settings import Settings
+    from linkedin_mcp.services.browser import BrowserAutomation
     from linkedin_mcp.services.linkedin.ad_library_client import LinkedInAdLibraryClient
+    from linkedin_mcp.services.linkedin.client import LinkedInClient
     from linkedin_mcp.services.linkedin.data_provider import LinkedInDataProvider
     from linkedin_mcp.services.linkedin.fresh_data_client import FreshLinkedInDataClient
     from linkedin_mcp.services.linkedin.marketing_client import LinkedInMarketingClient
@@ -46,7 +52,12 @@ class AppContext:
     settings: "Settings"
 
     # LinkedIn API client (tomquirk/linkedin-api) - Unofficial, less reliable
-    linkedin_client: "Linkedin | None" = None
+    linkedin_client: "LinkedInClient | None" = None
+
+    # One browser page per server. Serialize navigation, identity checks and sends.
+    messaging_client: "LinkedInClient | None" = None
+    messaging_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+    inbox_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
 
     # LinkedIn Official API client (OAuth 2.0) - Official, reliable for basic profile
     official_client: "LinkedInOfficialClient | None" = None
@@ -72,7 +83,9 @@ class AppContext:
     # Scheduler
     scheduler: "AsyncIOScheduler | None" = None
 
-    # Browser automation
+    # The profile browser is independent of the dedicated messaging browser.
+    playwright: "Playwright | None" = None
+    browser_automation: "BrowserAutomation | None" = None
     browser: "Browser | None" = None
     browser_context: "BrowserContext | None" = None
 
@@ -82,6 +95,29 @@ class AppContext:
     # State flags
     _initialized: bool = field(default=False, repr=False)
     _shutting_down: bool = field(default=False, repr=False)
+
+    @asynccontextmanager
+    async def messaging(self) -> AsyncIterator["LinkedInClient"]:
+        """Use the signed-in browser without initializing the legacy cookie client."""
+        from linkedin_mcp.services.linkedin.client import LinkedInClient
+
+        if not self.settings.features.messaging_enabled:
+            raise ValueError("Messaging is disabled by FEATURE_MESSAGING_ENABLED")
+        async with self.messaging_lock:
+            if self.is_shutting_down:
+                raise RuntimeError("Server is shutting down")
+            if self.messaging_client is None:
+                self.messaging_client = LinkedInClient(
+                    rate_limit=self.settings.rate_limit.requests_per_minute * 60
+                )
+            try:
+                yield self.messaging_client
+            except BaseException:
+                # Do not cache a failed login or a page in an uncertain state.
+                client, self.messaging_client = self.messaging_client, None
+                with CancelScope(shield=True), suppress(Exception):
+                    await client.close()
+                raise
 
     @property
     def is_initialized(self) -> bool:
@@ -131,10 +167,7 @@ class AppContext:
     @property
     def has_scheduler(self) -> bool:
         """Check if scheduler is available and enabled."""
-        return (
-            self.scheduler is not None
-            and self.settings.scheduler.enabled
-        )
+        return self.scheduler is not None and self.settings.scheduler.enabled
 
     @property
     def has_browser(self) -> bool:
@@ -164,14 +197,8 @@ class AppContext:
             raise RuntimeError("Database not initialized")
 
         from sqlalchemy.ext.asyncio import AsyncSession
-        from sqlalchemy.orm import sessionmaker
 
-        async_session = sessionmaker(
-            self.db_engine,
-            class_=AsyncSession,
-            expire_on_commit=False,
-        )
-        return async_session()
+        return AsyncSession(self.db_engine, expire_on_commit=False)
 
     def mark_initialized(self) -> None:
         """Mark the context as fully initialized."""
@@ -206,8 +233,7 @@ def get_context() -> AppContext:
     """
     if _app_context is None:
         raise RuntimeError(
-            "Application context not initialized. "
-            "Ensure the server lifespan has started."
+            "Application context not initialized. Ensure the server lifespan has started."
         )
     return _app_context
 

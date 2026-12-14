@@ -2,18 +2,23 @@
 LinkedIn MCP Authentication CLI.
 
 Provides commands for:
+- Interactive browser sign-in for messaging
 - OAuth authentication (official API)
 - Cookie extraction (unofficial API)
 - Status checking
 """
 
 import argparse
+import asyncio
+import json
 import sys
-from datetime import datetime
+from collections.abc import Callable
+from datetime import UTC, datetime
+from http.cookiejar import CookieJar
 from pathlib import Path
 
 from linkedin_mcp.config.settings import get_settings
-from linkedin_mcp.core.logging import configure_logging, get_logger
+from linkedin_mcp.core.logging import configure_logging
 from linkedin_mcp.services.linkedin.official_client import LinkedInOfficialClient
 from linkedin_mcp.services.storage.token_storage import (
     CookieData,
@@ -26,154 +31,146 @@ from linkedin_mcp.services.storage.token_storage import (
     store_unofficial_cookies,
 )
 
-logger = get_logger(__name__)
+
+def _browser_session_path() -> Path:
+    from linkedin_mcp.services.linkedin.headless_scraper import HeadlessLinkedInScraper
+
+    return HeadlessLinkedInScraper.DEFAULT_SESSION_DIR / "session.json"
 
 
-def cmd_status(args: argparse.Namespace) -> int:
-    """Check authentication status for both APIs."""
-    print("\n=== LinkedIn MCP Authentication Status ===\n")
+def _legacy_cookie_path() -> Path:
+    path = get_settings().session_cookie_path
+    if path is None:
+        raise ValueError("The local session path was not configured")
+    return path
 
-    # Check Official OAuth
-    print("📱 Official API (OAuth 2.0):")
-    official_token = get_official_token()
+
+def _legacy_oauth_path() -> Path:
+    return _legacy_cookie_path().parent / "oauth_token.json"
+
+
+async def _sign_in_browser() -> bool:
+    from linkedin_mcp.services.linkedin.headless_scraper import HeadlessLinkedInScraper
+
+    scraper = HeadlessLinkedInScraper(interactive=True)
+    try:
+        authenticated = await scraper.ensure_authenticated()
+    finally:
+        await scraper.close()
+    return authenticated and _browser_session_path().is_file()
+
+
+def cmd_browser(_args: argparse.Namespace) -> int:
+    """Authorize the dedicated LinkedIn messaging session interactively."""
+    print("Checking the messaging session. Sign in directly on LinkedIn if prompted.")
+    try:
+        if asyncio.run(_sign_in_browser()):
+            print("LinkedIn browser session saved. Restart any running MCP server.")
+            return 0
+    except Exception as exc:
+        print(f"Browser sign-in failed ({type(exc).__name__}).")
+    print("Check that Chromium is installed with 'playwright install chromium' and try again.")
+    return 1
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    """Check local credential state without connecting to LinkedIn."""
+    print("LinkedIn MCP authentication status (local checks only)")
+    if _browser_session_path().is_file():
+        print("Messaging browser session saved, unverified. Read conversations to verify access.")
+    else:
+        print("No messaging browser session saved. Run 'linkedin-mcp-auth browser'.")
+
+    official_token = get_official_token(include_expired=True)
     if official_token:
         if official_token.is_expired:
-            print("   ❌ Token EXPIRED")
-            print("      Run: linkedin-mcp-auth oauth")
-        elif official_token.expires_soon:
-            print(f"   ⚠️  Token expires in {official_token.days_until_expiry} days")
-            print("      Consider re-authenticating soon")
+            print("OAuth token expired. Run 'linkedin-mcp-auth oauth' with your approved scopes.")
         else:
-            print(f"   ✅ Authenticated ({official_token.days_until_expiry} days remaining)")
-        print(f"      Scopes: {', '.join(official_token.scopes)}")
+            print(
+                f"OAuth token saved, unverified. Expires in {official_token.days_until_expiry} days."
+            )
+        if official_token.scopes:
+            print(f"Stored OAuth scopes include {', '.join(official_token.scopes)}.")
     else:
-        print("   ❌ Not authenticated")
-        print("      Run: linkedin-mcp-auth oauth")
+        print("No OAuth token in the keychain.")
+    if _legacy_oauth_path().is_file():
+        print(
+            "A legacy OAuth file is present. 'linkedin-mcp-auth logout --oauth' clears both stores."
+        )
 
-    print()
-
-    # Check Unofficial Cookies
-    print("🍪 Unofficial API (Cookies):")
     cookies = get_unofficial_cookies()
     if cookies:
-        if cookies.is_stale:
-            print(f"   ⚠️  Cookies may be stale ({cookies.hours_since_extraction}h old)")
-            print("      Run: linkedin-mcp-auth extract-cookies")
-        else:
-            print(f"   ✅ Cookies loaded ({cookies.hours_since_extraction}h old)")
-        if cookies.browser:
-            print(f"      Source: {cookies.browser}")
+        freshness = "may be stale" if cookies.is_stale else "unverified"
+        print(f"Legacy API cookies saved {cookies.hours_since_extraction}h ago, {freshness}.")
     else:
-        print("   ❌ No cookies stored")
-        print("      Run: linkedin-mcp-auth extract-cookies")
-
-    print()
+        print("No legacy API cookies in the keychain.")
     return 0
 
 
+def _requested_scopes(args: argparse.Namespace) -> list[str]:
+    # Monitoring can be authorized without permission to post or read email.
+    scopes = ["openid", "profile"]
+    if args.community_management or not (args.read_comments or args.read_posts):
+        scopes.extend(["email", "w_member_social"])
+    if args.community_management:
+        scopes.extend(["w_member_social_feed", "r_member_postAnalytics"])
+    if args.read_posts:
+        scopes.append("r_member_social")
+    if args.read_comments:
+        scopes.append("r_member_social_feed")
+    return scopes
+
+
 def cmd_oauth(args: argparse.Namespace) -> int:
-    """Start OAuth authentication flow."""
+    """Start OAuth authentication only for the requested permissions."""
     settings = get_settings()
-
-    print("\n=== LinkedIn OAuth Authentication ===\n")
-
-    # Check for client credentials
     if not settings.linkedin.client_id or not settings.linkedin.client_secret:
-        print("❌ LinkedIn OAuth credentials not configured.")
-        print()
-        print("Please set the following environment variables:")
-        print("   LINKEDIN_CLIENT_ID=your_client_id")
-        print("   LINKEDIN_CLIENT_SECRET=your_client_secret")
-        print()
-        print("Get these from: https://www.linkedin.com/developers/apps")
+        print("Set LINKEDIN_CLIENT_ID and LINKEDIN_CLIENT_SECRET from your LinkedIn developer app.")
+        return 1
+    if args.timeout <= 0:
+        print("Choose an authorization timeout greater than zero.")
         return 1
 
-    # Check if already authenticated (and not forcing)
+    scopes = _requested_scopes(args)
     if not args.force:
         existing_token = get_official_token()
-        if existing_token and not existing_token.is_expired:
-            print(f"✅ Already authenticated ({existing_token.days_until_expiry} days remaining)")
-            print()
-            print("Use --force to re-authenticate anyway.")
+        if existing_token and set(scopes).issubset(existing_token.scopes):
+            print("The saved token covers the requested scopes. Use --force to sign in again.")
             return 0
 
-    # OAuth scopes for LinkedIn API
-    # w_member_social = posts only (Share on LinkedIn product)
-    # w_member_social_feed = posts, comments, reactions (Community Management API)
-    scopes = [
-        # Core OIDC scopes (required)
-        "openid",
-        "profile",
-        "email",
-        # Share on LinkedIn - create and manage posts
-        "w_member_social",
-    ]
+    print(f"Requesting LinkedIn authorization for {', '.join(scopes)}.")
+    if args.read_posts or args.read_comments:
+        print("Member read permissions require separate approval for your developer app.")
+    print("Review the permissions in your browser. This replaces the previous local token.")
 
-    # Add Community Management scopes if enabled
-    if args.community_management:
-        scopes.append("w_member_social_feed")
-        # r_member_postAnalytics - required for post analytics (impressions, engagement, etc.)
-        # Available in Community Management API starting from API version 202506
-        scopes.append("r_member_postAnalytics")
-        # Note: r_member_social (read posts) requires separate LinkedIn approval
-
-    print("Requesting OAuth 2.0 Authorization with the following scopes:")
-    print()
-    print("   📋 SCOPES REQUESTED:")
-    print("   ─────────────────────────────────────────────────────────")
-    print("   • openid               - OpenID Connect authentication")
-    print("   • profile              - Basic profile information (name, photo)")
-    print("   • email                - Email address")
-    print("   • w_member_social      - Create and manage posts")
-    if args.community_management:
-        print("   • w_member_social_feed - Comments and reactions (Community Mgmt)")
-        print("   • r_member_postAnalytics - Post analytics (impressions, engagement)")
-    print("   ─────────────────────────────────────────────────────────")
-    print()
-    print("A browser window will open for you to authorize these permissions.")
-    print()
-
-    # Initialize client
     client = LinkedInOfficialClient(
-        client_id=settings.linkedin.client_id.get_secret_value()
-        if settings.linkedin.client_id
-        else "",
-        client_secret=settings.linkedin.client_secret.get_secret_value()
-        if settings.linkedin.client_secret
-        else "",
+        client_id=settings.linkedin.client_id.get_secret_value(),
+        client_secret=settings.linkedin.client_secret.get_secret_value(),
         redirect_uri=settings.linkedin.redirect_uri,
         scopes=scopes,
     )
-
-    # Start authentication
-    # Pass force_consent=True when --force flag is used to show consent screen
-    if client.authenticate_interactive(timeout=args.timeout, force_consent=args.force):
-        # Store token
-        token_data = TokenData(
-            access_token=client._access_token,
-            expires_at=datetime.fromtimestamp(client._token_expires_at),
-            scopes=client.scopes,
-        )
-        store_official_token(token_data)
-
-        print()
-        print("✅ Authentication successful!")
-        print(f"   Token valid for {token_data.days_until_expiry} days")
-        print("   Token stored securely in system keychain")
-
-        # Test the token
-        user_info = client.get_user_info()
-        if user_info:
-            print()
-            print(f"   Logged in as: {user_info.get('name', 'Unknown')}")
-            print(f"   Email: {user_info.get('email', 'Unknown')}")
-
-        return 0
-    else:
-        print()
-        print("❌ Authentication failed or timed out.")
-        print("   Please try again.")
+    if not client.authenticate_interactive(timeout=args.timeout, force_consent=args.force):
+        print("Authentication failed or timed out.")
         return 1
+    if not client._access_token or not client._token_expires_at:
+        print("The OAuth response did not contain a usable token.")
+        return 1
+    if not set(scopes).issubset(client.scopes):
+        print(
+            "LinkedIn did not grant every requested permission. The previous token was preserved."
+        )
+        return 1
+    token_data = TokenData(
+        access_token=client._access_token,
+        expires_at=datetime.fromtimestamp(client._token_expires_at, tz=UTC),
+        scopes=client.scopes,
+    )
+    if not store_official_token(token_data):
+        print("Could not save the token in your system keychain. Check keychain access and retry.")
+        return 1
+
+    print("OAuth token saved in your system keychain. Restart any running MCP server.")
+    return 0
 
 
 def cmd_extract_cookies(args: argparse.Namespace) -> int:
@@ -188,7 +185,7 @@ def cmd_extract_cookies(args: argparse.Namespace) -> int:
         print(f"Extracting cookies from {browser.title()}...")
 
         # Browser function mapping
-        browser_funcs = {
+        browser_funcs: dict[str, Callable[..., CookieJar]] = {
             "chrome": browser_cookie3.chrome,
             "firefox": browser_cookie3.firefox,
             "edge": browser_cookie3.edge,
@@ -235,19 +232,6 @@ def cmd_extract_cookies(args: argparse.Namespace) -> int:
         except Exception:
             pass
 
-        # Last resort: get ALL cookies and filter for LinkedIn
-        if not li_at or not jsessionid:
-            try:
-                all_cookies = browser_func()
-                for cookie in all_cookies:
-                    if "linkedin" in cookie.domain.lower():
-                        if cookie.name == "li_at" and not li_at:
-                            li_at = cookie.value
-                        elif cookie.name == "JSESSIONID" and not jsessionid:
-                            jsessionid = cookie.value
-            except Exception:
-                pass
-
         if not li_at:
             print("❌ Could not find li_at cookie.")
             print()
@@ -264,7 +248,9 @@ def cmd_extract_cookies(args: argparse.Namespace) -> int:
             jsessionid=jsessionid,
             browser=browser,
         )
-        store_unofficial_cookies(cookie_data)
+        if not store_unofficial_cookies(cookie_data):
+            print("Could not save cookies. Check system keychain access and retry.")
+            return 1
 
         print()
         print("✅ Cookies extracted successfully!")
@@ -277,7 +263,7 @@ def cmd_extract_cookies(args: argparse.Namespace) -> int:
         return 0
 
     except Exception as e:
-        print(f"❌ Error extracting cookies: {e}")
+        print(f"Cookie extraction failed ({type(e).__name__}).")
         print()
         print("Common issues:")
         print("   - Browser is running (try closing it)")
@@ -287,22 +273,40 @@ def cmd_extract_cookies(args: argparse.Namespace) -> int:
 
 
 def cmd_logout(args: argparse.Namespace) -> int:
-    """Clear stored credentials."""
-    print("\n=== LinkedIn MCP Logout ===\n")
+    """Clear only the requested local credentials, including legacy token files."""
+    if not (args.all or args.oauth or args.cookies or args.browser):
+        print("Specify --browser, --oauth, --cookies or --all.")
+        return 1
 
+    ok = True
+    files: list[Path] = []
     if args.all or args.oauth:
-        if delete_official_token():
-            print("✅ Deleted official OAuth token")
-        else:
-            print("⚠️  No official token to delete")
-
+        ok = delete_official_token() and ok
+        files.append(_legacy_oauth_path())
     if args.all or args.cookies:
-        if delete_unofficial_cookies():
-            print("✅ Deleted unofficial cookies")
-        else:
-            print("⚠️  No cookies to delete")
-
-    print()
+        ok = delete_unofficial_cookies() and ok
+        cookie_path = _legacy_cookie_path()
+        # SESSION_COOKIE_PATH may point outside the app data directory.
+        try:
+            if cookie_path.is_file() and cookie_path.name != "session_cookies.json":
+                cookies = json.loads(cookie_path.read_text())
+                if not isinstance(cookies, dict) or not cookies.get("li_at"):
+                    raise ValueError("Unrecognized legacy cookie file")
+            files.append(cookie_path)
+        except (OSError, ValueError):
+            print("The configured cookie file was not recognized and was left untouched.")
+            ok = False
+    if args.all or args.browser:
+        files.append(_browser_session_path())
+    for path in files:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            ok = False
+    if not ok:
+        print("Some credentials could not be removed. Check local file and keychain permissions.")
+        return 1
+    print("Requested local credentials cleared. Restart any running MCP server.")
     return 0
 
 
@@ -318,6 +322,9 @@ def main() -> int:
     # Status command
     status_parser = subparsers.add_parser("status", help="Check authentication status")
     status_parser.set_defaults(func=cmd_status)
+
+    browser_parser = subparsers.add_parser("browser", help="Sign in to LinkedIn for messaging")
+    browser_parser.set_defaults(func=cmd_browser)
 
     # OAuth command
     oauth_parser = subparsers.add_parser("oauth", help="Authenticate via OAuth")
@@ -340,6 +347,16 @@ def main() -> int:
         action="store_true",
         help="Include Community Management API scope (w_member_social_feed) for comments/reactions",
     )
+    oauth_parser.add_argument(
+        "--read-posts",
+        action="store_true",
+        help="Request restricted member post discovery (r_member_social) for approved apps",
+    )
+    oauth_parser.add_argument(
+        "--read-comments",
+        action="store_true",
+        help="Request restricted comment reads (r_member_social_feed) for approved apps",
+    )
     oauth_parser.set_defaults(func=cmd_oauth)
 
     # Extract cookies command
@@ -352,9 +369,17 @@ def main() -> int:
         "-b",
         default="chrome",
         choices=[
-            "chrome", "arc", "brave", "edge", "firefox",
-            "opera", "opera_gx", "vivaldi", "chromium",
-            "safari", "librewolf"
+            "chrome",
+            "arc",
+            "brave",
+            "edge",
+            "firefox",
+            "opera",
+            "opera_gx",
+            "vivaldi",
+            "chromium",
+            "safari",
+            "librewolf",
         ],
         help="Browser to extract cookies from (default: chrome)",
     )
@@ -366,7 +391,7 @@ def main() -> int:
         "--all",
         "-a",
         action="store_true",
-        help="Clear all credentials",
+        help="Clear local browser, OAuth and cookie credentials. Stop the MCP server first.",
     )
     logout_parser.add_argument(
         "--oauth",
@@ -377,6 +402,11 @@ def main() -> int:
         "--cookies",
         action="store_true",
         help="Clear only cookies",
+    )
+    logout_parser.add_argument(
+        "--browser",
+        action="store_true",
+        help="Remove the saved messaging browser session. Stop the MCP server first.",
     )
     logout_parser.set_defaults(func=cmd_logout)
 
@@ -390,13 +420,11 @@ def main() -> int:
     # Configure logging - use console format and suppress INFO logs for cleaner CLI output
     settings = get_settings()
     # Override to console format and WARNING level for CLI
-    settings.logging.format = "console"
-    settings.logging.level = "WARNING"
-    configure_logging(settings.logging)
+    configure_logging(settings.logging.model_copy(update={"level": "WARNING", "format": "console"}))
 
     # Run command
     try:
-        return args.func(args)
+        return int(args.func(args))
     except KeyboardInterrupt:
         print("\nCancelled.")
         return 130
