@@ -19,7 +19,14 @@ from pathlib import Path
 
 from linkedin_mcp.config.settings import get_settings
 from linkedin_mcp.core.logging import configure_logging
-from linkedin_mcp.services.linkedin.official_client import LinkedInOfficialClient
+from linkedin_mcp.services.linkedin.official_client import (
+    PROFILE_SCOPES,
+    SCOPE_FLAGS,
+    LinkedInOfficialClient,
+    known_scopes,
+    parse_scopes,
+    renewal_command,
+)
 from linkedin_mcp.services.storage.token_storage import (
     CookieData,
     TokenData,
@@ -83,14 +90,18 @@ def cmd_status(_args: argparse.Namespace) -> int:
 
     official_token = get_official_token(include_expired=True)
     if official_token:
+        scopes = known_scopes(official_token.scopes)
         if official_token.is_expired:
-            print("OAuth token expired. Run 'linkedin-mcp-auth oauth' with your approved scopes.")
+            print("OAuth token expired.")
         else:
             print(
                 f"OAuth token saved, unverified. Expires in {official_token.days_until_expiry} days."
             )
-        if official_token.scopes:
-            print(f"Stored OAuth scopes include {', '.join(official_token.scopes)}.")
+        if scopes:
+            print(f"Stored OAuth scopes include {', '.join(scopes)}.")
+        print(f"To renew or review permissions, run '{renewal_command(scopes)}'.")
+        if get_settings().linkedin.redirect_uri.lower().startswith("https://"):
+            print("For HTTPS sign-in also supply --tls-cert FILE and --tls-key FILE.")
     else:
         print("No OAuth token in the keychain.")
     if _legacy_oauth_path().is_file():
@@ -108,21 +119,21 @@ def cmd_status(_args: argparse.Namespace) -> int:
 
 
 def _requested_scopes(args: argparse.Namespace) -> list[str]:
-    # Monitoring can be authorized without permission to post or read email.
-    scopes = ["openid", "profile"]
-    if args.community_management or not (args.read_comments or args.read_posts):
-        scopes.extend(["email", "w_member_social"])
+    scopes = list(PROFILE_SCOPES)
+    # Keep the original no-flag publishing flow. Explicit options never imply publishing.
+    if not (args.permissions or args.profile_only or args.community_management):
+        scopes.append("w_member_social")
     if args.community_management:
-        scopes.extend(["w_member_social_feed", "r_member_postAnalytics"])
-    if args.read_posts:
-        scopes.append("r_member_social")
-    if args.read_comments:
-        scopes.append("r_member_social_feed")
-    return scopes
+        scopes.extend(["w_member_social", "w_member_social_feed", "r_member_postAnalytics"])
+    scopes.extend(args.permissions or [])
+    return list(dict.fromkeys(scopes))
 
 
 def cmd_oauth(args: argparse.Namespace) -> int:
     """Start OAuth authentication only for the requested permissions."""
+    if args.profile_only and (args.permissions or args.community_management):
+        print("Use --profile-only by itself to request just openid and profile.")
+        return 1
     settings = get_settings()
     if not settings.linkedin.client_id or not settings.linkedin.client_secret:
         print("Set LINKEDIN_CLIENT_ID and LINKEDIN_CLIENT_SECRET from your LinkedIn developer app.")
@@ -134,14 +145,13 @@ def cmd_oauth(args: argparse.Namespace) -> int:
     scopes = _requested_scopes(args)
     if not args.force:
         existing_token = get_official_token()
-        if existing_token and set(scopes).issubset(existing_token.scopes):
-            print("The saved token covers the requested scopes. Use --force to sign in again.")
+        if existing_token and set(scopes) == set(parse_scopes(existing_token.scopes)):
+            print("The saved token matches the requested scopes. Use --force to sign in again.")
             return 0
 
     print(f"Requesting LinkedIn authorization for {', '.join(scopes)}.")
-    if args.read_posts or args.read_comments:
-        print("Member read permissions require separate approval for your developer app.")
-    print("Review the permissions in your browser. This replaces the previous local token.")
+    print("Request all needed permissions together. Changing scopes can invalidate earlier tokens.")
+    print("Review the permissions in your browser. Your developer app must have each scope.")
 
     client = LinkedInOfficialClient(
         client_id=settings.linkedin.client_id.get_secret_value(),
@@ -149,16 +159,19 @@ def cmd_oauth(args: argparse.Namespace) -> int:
         redirect_uri=settings.linkedin.redirect_uri,
         scopes=scopes,
     )
-    if not client.authenticate_interactive(timeout=args.timeout, force_consent=args.force):
+    if not client.authenticate_interactive(
+        timeout=args.timeout,
+        force_consent=args.force,
+        tls_cert=args.tls_cert,
+        tls_key=args.tls_key,
+    ):
         print("Authentication failed or timed out.")
         return 1
     if not client._access_token or not client._token_expires_at:
         print("The OAuth response did not contain a usable token.")
         return 1
-    if not set(scopes).issubset(client.scopes):
-        print(
-            "LinkedIn did not grant every requested permission. The previous token was preserved."
-        )
+    if set(scopes) != set(client.scopes):
+        print("Granted permissions differed from the request. No new token was saved.")
         return 1
     token_data = TokenData(
         access_token=client._access_token,
@@ -327,7 +340,15 @@ def main() -> int:
     browser_parser.set_defaults(func=cmd_browser)
 
     # OAuth command
-    oauth_parser = subparsers.add_parser("oauth", help="Authenticate via OAuth")
+    oauth_parser = subparsers.add_parser(
+        "oauth",
+        help="Authenticate via OAuth",
+        description=(
+            "Request openid and profile plus the permissions you select. Without a permission "
+            "flag, the default is --write-posts. Combine all needed flags in one command. "
+            "Changing scopes can invalidate previous tokens."
+        ),
+    )
     oauth_parser.add_argument(
         "--force",
         "-f",
@@ -342,21 +363,43 @@ def main() -> int:
         help="Timeout in seconds for authentication (default: 120)",
     )
     oauth_parser.add_argument(
+        "--tls-cert",
+        type=Path,
+        metavar="FILE",
+        help="Browser-trusted PEM certificate chain for an HTTPS loopback callback",
+    )
+    oauth_parser.add_argument(
+        "--tls-key",
+        type=Path,
+        metavar="FILE",
+        help="Matching unencrypted local PEM key for --tls-cert. HTTPS requires both files.",
+    )
+    oauth_parser.add_argument(
+        "--profile-only",
+        action="store_true",
+        help="Sign in with openid and profile only",
+    )
+    oauth_parser.add_argument(
         "--community-management",
         "-c",
         action="store_true",
-        help="Include Community Management API scope (w_member_social_feed) for comments/reactions",
+        help="Shortcut for --write-posts --write-comments --read-analytics",
     )
-    oauth_parser.add_argument(
-        "--read-posts",
-        action="store_true",
-        help="Request restricted member post discovery (r_member_social) for approved apps",
-    )
-    oauth_parser.add_argument(
-        "--read-comments",
-        action="store_true",
-        help="Request restricted comment reads (r_member_social_feed) for approved apps",
-    )
+    for scope, description in (
+        ("email", "Request your primary email address"),
+        ("w_member_social", "Publish and manage posts using Share on LinkedIn"),
+        ("w_member_social_feed", "Write comments, replies and reactions with app approval"),
+        ("r_member_social", "Discover posts with restricted member read access"),
+        ("r_member_social_feed", "Read comments and replies with restricted member read access"),
+        ("r_member_postAnalytics", "Read your post analytics with app approval"),
+    ):
+        oauth_parser.add_argument(
+            SCOPE_FLAGS[scope],
+            dest="permissions",
+            action="append_const",
+            const=scope,
+            help=f"{description} ({scope})",
+        )
     oauth_parser.set_defaults(func=cmd_oauth)
 
     # Extract cookies command

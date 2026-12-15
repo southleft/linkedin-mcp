@@ -52,6 +52,8 @@ coverage.xml
 
 # Environments
 .env
+.env.*
+!.env.example
 .venv
 env/
 venv/
@@ -107,3 +109,9 @@ secrets/
 
 # Serena AI tool cache
 .serena/
+
+# Local agent configuration and account state
+.claude/
+.linkedin-mcp/
+oauth_token.json
+browser-session/

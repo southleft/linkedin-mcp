@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlsplit
 
 from linkedin_mcp.core.exceptions import LinkedInAPIError
+from linkedin_mcp.services.linkedin import comment_api
 from linkedin_mcp.services.linkedin.analytics_client import LinkedInAnalyticsClient
 from linkedin_mcp.services.linkedin.post_data import ProviderPage, social_count
 from linkedin_mcp.services.linkedin.posts_client import LinkedInPostsClient
@@ -183,16 +184,19 @@ async def read_my_posts(
     # An explicit public ID selects that profile. Never silently substitute a
     # different signed-in account when that profile is unavailable.
     if not profile_id and official and official.is_authenticated and official._access_token:
-        try:
-            member = _dict(await asyncio.to_thread(official.get_my_profile))
-            profile_id = profile_slug(member.get("public_id") or member.get("publicIdentifier"))
-            if member.get("id"):
-                member_urn = _PERSON + str(member["id"])
-                api = LinkedInAnalyticsClient(official._access_token, member_urn)
-                rows = _page(await asyncio.to_thread(api.get_my_posts, count=count), "posts")
-                profile_id = member_urn
-        except Exception:
-            warnings.append("Official post discovery unavailable. Check r_member_social access.")
+        if "r_member_social" not in official.scopes:
+            warnings.append("Discovery requires r_member_social. Use post_urns to check known posts.")
+        else:
+            try:
+                member = _dict(await asyncio.to_thread(official.get_my_profile))
+                profile_id = profile_slug(member.get("public_id") or member.get("publicIdentifier"))
+                if member.get("id"):
+                    member_urn = _PERSON + str(member["id"])
+                    api = LinkedInAnalyticsClient(official._access_token, member_urn)
+                    rows = _page(await asyncio.to_thread(api.get_my_posts, count=count), "posts")
+                    profile_id = member_urn
+            except Exception:
+                warnings.append("Official post discovery unavailable. Check r_member_social access.")
 
     if rows is None and provider:
         try:
@@ -320,6 +324,7 @@ def _comment(
         "is_self": is_self,
         "text": text,
         "parent_comment": str(parent) if isinstance(parent, (str, int)) else None,
+        "reply_count": social_count(row.get("reply_count")),
         "created_at": created_at,
         "author": author,
         "engagement": _dict(row.get("engagement")),
@@ -328,25 +333,32 @@ def _comment(
 
 async def _official_comments(
     api: LinkedInPostsClient, urn: str, limit: int
-) -> tuple[list[Any], bool]:
+) -> tuple[list[Any], bool, bool]:
     result = await asyncio.to_thread(api.get_post_comments, urn, count=limit)
     rows = _page(result, "comments")
-    paging = _dict(result.get("paging"))
-    more = int(paging.get("total", 0) or 0) > len(rows) or any(
-        _dict(link).get("rel") == "next" for link in paging.get("links") or []
-    )
-    checked = 0
-    for row in rows:
-        reply_count = _dict(row).get("reply_count")
-        if not reply_count or not row.get("urn") or checked >= _MAX_REPLY_THREADS:
+    # LinkedIn often omits commentsSummary. Check reported threads first, then
+    # use any remaining budget to look for replies with an unknown count.
+    partial_threads = False
+    checked: set[str] = set()
+    for row in sorted(rows, key=lambda r: r.get("reply_count") is None):
+        parent = row.get("urn")
+        if row.get("reply_count") == 0 or parent in checked:
             continue
-        checked += 1
+        if (
+            not parent
+            or not comment_api.COMMENT.fullmatch(parent)
+            or len(checked) >= _MAX_REPLY_THREADS
+        ):
+            partial_threads = True
+            continue
+        checked.add(parent)
         try:
-            page = await asyncio.to_thread(api.get_post_comments, row["urn"], count=limit)
+            page = await asyncio.to_thread(api.get_post_comments, parent, count=limit)
             row["replies"] = _page(page, "comments")
+            partial_threads |= bool(page.get("truncated"))
         except Exception:
-            more = True
-    return rows, more
+            partial_threads = True
+    return rows, bool(result.get("truncated")), partial_threads
 
 
 async def read_post_comments(
@@ -374,13 +386,21 @@ async def read_post_comments(
         and official._access_token
         and not post_urn.startswith("urn:li:activity:")
     ):
-        try:
-            api = LinkedInPostsClient(official._access_token)
-            rows, truncated = await _official_comments(api, post_urn, limit)
-        except Exception:
-            warnings.append(
-                "Official comments unavailable. Check the post URN and r_member_social_feed access."
-            )
+        if "r_member_social_feed" not in official.scopes:
+            warnings.append(comment_api.READ_HINT)
+        else:
+            try:
+                api = LinkedInPostsClient(official._access_token)
+                rows, truncated, partial_threads = await _official_comments(api, post_urn, limit)
+                if partial_threads:
+                    truncated = True
+                    warnings.append(
+                        "Reply coverage is partial. Use get_comment_replies with a full comment URN to check a thread."
+                    )
+            except Exception:
+                warnings.append(
+                    "Official comments unavailable. Check the post URN and read access."
+                )
         if rows and not (profile_id or "").startswith(_PERSON):
             try:
                 member = _dict(await asyncio.to_thread(official.get_my_profile))
@@ -452,6 +472,9 @@ async def read_post_comments(
         "source": source,
         "comments": items,
         "count": len(items),
-        "truncated": truncated or missing_replies or len(rows) >= limit or len(comments) > limit,
+        "truncated": truncated
+        or missing_replies
+        or (source != "official_api" and len(rows) >= limit)
+        or len(comments) > limit,
         "warnings": list(dict.fromkeys(warnings)),
     }

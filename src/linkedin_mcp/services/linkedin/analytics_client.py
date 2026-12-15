@@ -11,12 +11,16 @@ Supports:
 - Content calendar generation
 """
 
+import re
 from datetime import datetime, timedelta
 from enum import Enum
 from typing import Any
+from urllib.parse import quote
 
 import requests
 import structlog
+
+from linkedin_mcp.config.constants import LINKEDIN_API_VERSION
 
 logger = structlog.get_logger(__name__)
 
@@ -29,6 +33,35 @@ class AnalyticsMetric(str, Enum):
     RESHARE = "RESHARE"  # Number of reshares/reposts
     REACTION = "REACTION"  # Total reactions (likes, celebrates, etc.)
     COMMENT = "COMMENT"  # Number of comments
+
+    POST_SAVE = "POST_SAVE"
+    POST_SEND = "POST_SEND"
+    LINK_CLICKS = "LINK_CLICKS"
+    PREMIUM_CTA_CLICKS = "PREMIUM_CTA_CLICKS"
+    FOLLOWER_GAINED_FROM_CONTENT = "FOLLOWER_GAINED_FROM_CONTENT"
+    PROFILE_VIEW_FROM_CONTENT = "PROFILE_VIEW_FROM_CONTENT"
+
+
+METRIC_FIELDS = {
+    AnalyticsMetric.IMPRESSION: "impressions",
+    AnalyticsMetric.MEMBERS_REACHED: "unique_impressions",
+    AnalyticsMetric.RESHARE: "shares",
+    AnalyticsMetric.REACTION: "reactions",
+    AnalyticsMetric.COMMENT: "comments",
+    AnalyticsMetric.POST_SAVE: "saves",
+    AnalyticsMetric.POST_SEND: "sends",
+    AnalyticsMetric.LINK_CLICKS: "click_count",
+    AnalyticsMetric.PREMIUM_CTA_CLICKS: "premium_cta_clicks",
+    AnalyticsMetric.FOLLOWER_GAINED_FROM_CONTENT: "followers_gained",
+    AnalyticsMetric.PROFILE_VIEW_FROM_CONTENT: "profile_views",
+}
+DEFAULT_METRICS = [
+    AnalyticsMetric.IMPRESSION,
+    AnalyticsMetric.MEMBERS_REACHED,
+    AnalyticsMetric.RESHARE,
+    AnalyticsMetric.REACTION,
+    AnalyticsMetric.COMMENT,
+]
 
 
 class TimePeriod(str, Enum):
@@ -49,7 +82,7 @@ class LinkedInAnalyticsClient:
     """
 
     API_BASE = "https://api.linkedin.com"
-    API_VERSION = "202611"
+    API_VERSION = LINKEDIN_API_VERSION
 
     def __init__(self, access_token: str, member_urn: str | None = None):
         """
@@ -87,16 +120,19 @@ class LinkedInAnalyticsClient:
                 f"{self.API_BASE}/v2/userinfo",
                 headers=self._get_headers(),
                 timeout=15,
+                allow_redirects=False,
             )
-            if response.ok:
+            if response.status_code == 200:
                 data = response.json()
                 member_id = data.get("sub")
+                if not isinstance(member_id, str) or not member_id:
+                    raise ValueError("No member identity returned")
                 return f"urn:li:person:{member_id}"
             else:
                 logger.error("Failed to fetch member URN", status=response.status_code)
                 raise ValueError("Could not fetch member URN")
         except Exception as e:
-            logger.error("Error fetching member URN", error=str(e))
+            logger.error("Error fetching member URN", error=type(e).__name__)
             raise
 
     def get_my_posts(
@@ -128,6 +164,7 @@ class LinkedInAnalyticsClient:
             headers={**self._get_headers(), "X-RestLi-Method": "FINDER"},
             params=params,
             timeout=15,
+            allow_redirects=False,
         )
         if response.status_code != 200:
             raise RuntimeError(f"Post finder failed (HTTP {response.status_code})")
@@ -136,97 +173,145 @@ class LinkedInAnalyticsClient:
             raise ValueError("Invalid response from the LinkedIn post finder")
         return posts
 
+    @staticmethod
+    def _total(payload: Any, metric: AnalyticsMetric, target: str, kind: str) -> int | None:
+        """Validate a TOTAL response before attributing a count to a post."""
+        if not isinstance(payload, dict) or payload.get("error") or payload.get("success") is False:
+            return None
+        rows = payload.get("elements")
+        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+            return None
+        row = rows[0]
+        reported = row.get("metricType")
+        if isinstance(reported, dict):
+            reported = reported.get(
+                "com.linkedin.adsexternalapi.memberanalytics.v1.CreatorPostAnalyticsMetricTypeV1"
+            )
+        entity = row.get("targetEntity")
+        if target == "me":
+            if entity is not None:
+                return None
+        elif entity != target and entity != {kind: target}:
+            return None
+        count = row.get("count")
+        if reported != metric.value or type(count) is not int or count < 0:
+            return None
+        return count
+
+    def analytics_report(
+        self,
+        post_urns: list[str] | None,
+        metrics: list[AnalyticsMetric] | None = None,
+        *,
+        aggregate: bool = False,
+    ) -> dict[str, Any]:
+        """One Rest.li finder request per target and metric. Never impute missing totals."""
+        if aggregate:
+            if post_urns is not None:
+                return {"success": False, "error": "Choose aggregate or post_urns."}
+            targets = ["me"]
+        else:
+            if (
+                not post_urns
+                or len(post_urns) > 10
+                or not all(re.fullmatch(r"urn:li:(share|ugcPost):[0-9]+", urn) for urn in post_urns)
+            ):
+                return {"success": False, "error": "Supply 1–10 share or ugcPost URNs."}
+            targets = list(dict.fromkeys(post_urns))
+        try:
+            selected = (
+                DEFAULT_METRICS
+                if metrics is None
+                else list(dict.fromkeys(AnalyticsMetric(item) for item in metrics))
+            )
+        except ValueError:
+            return {"success": False, "error": "Unsupported analytics metric."}
+        requested = len(targets) * len(selected)
+        if not 1 <= requested <= 50:
+            return {"success": False, "error": "Select 1–50 post/metric combinations."}
+
+        data: dict[str, dict[str, Any]] = {}
+        errors: list[dict[str, Any]] = []
+        attempted = received = 0
+        stopped = False
+        checked: list[str] = []
+        for target in targets:
+            checked.append(target)
+            kind = "ugc" if target.startswith("urn:li:ugcPost:") else "share"
+            finder = "q=me" if aggregate else (f"q=entity&entity=({kind}:{quote(target, safe='')})")
+            totals: dict[str, Any] = {}
+            for metric in selected:
+                url = (
+                    f"{self.API_BASE}/rest/memberCreatorPostAnalytics?"
+                    f"{finder}&queryType={metric.value}&aggregation=TOTAL"
+                )
+                attempted += 1
+                failure = {"target": target, "metric": metric.value}
+                try:
+                    response = self._session.get(
+                        url, headers=self._get_headers(), timeout=15, allow_redirects=False
+                    )
+                    status = response.status_code
+                    if status != 200:
+                        errors.append(
+                            {
+                                **failure,
+                                "status_code": status,
+                                "error": "LinkedIn rejected the request.",
+                            }
+                        )
+                        if status in (401, 403, 429) or status >= 500 or 300 <= status < 400:
+                            stopped = True
+                            break
+                        continue
+                    count = self._total(response.json(), metric, target, kind)
+                except ValueError:
+                    count = None
+                except requests.RequestException:
+                    errors.append({**failure, "error": "LinkedIn request failed."})
+                    stopped = True
+                    break
+                if count is None:
+                    errors.append({**failure, "error": "Missing or invalid total."})
+                    continue
+                received += 1
+                totals[METRIC_FIELDS[metric]] = count
+            if totals:
+                if (
+                    totals.get("impressions")
+                    and {"reactions", "comments", "shares"} <= totals.keys()
+                ):
+                    actions = totals["reactions"] + totals["comments"] + totals["shares"]
+                    totals["engagement_rate"] = round(100 * actions / totals["impressions"], 2)
+                data[target] = totals
+            if stopped:
+                break
+        report: dict[str, Any] = {
+            "success": received > 0,
+            "partial": 0 < received < requested,
+            "source": "official_api",
+            "aggregate": aggregate,
+            "analytics": data,
+            "metrics": [metric.value for metric in selected],
+            "coverage": {"requested": requested, "attempted": attempted, "received": received},
+            "errors": errors,
+        }
+        if not aggregate:
+            report.update(posts_analyzed=len(data), post_urns_checked=checked)
+        if not received:
+            report["error"] = "No verified analytics totals returned. Check errors and access."
+        return report
+
     def get_post_analytics(
         self,
         post_urns: list[str],
         metrics: list[AnalyticsMetric] | None = None,
     ) -> dict[str, dict[str, Any]]:
-        """
-        Get analytics for specific posts.
-
-        Args:
-            post_urns: List of post URNs to get analytics for
-            metrics: List of metrics to retrieve (default: all)
-
-        Returns:
-            Dict mapping post URN to analytics data
-        """
-        if not post_urns:
-            return {}
-
-        if metrics is None:
-            metrics = list(AnalyticsMetric)
-
-        try:
-            # Build the query params for batch analytics
-            # The API uses comma-separated URN list
-            posts_param = ",".join(post_urns)
-
-            response = self._session.get(
-                f"{self.API_BASE}/rest/memberCreatorPostAnalytics",
-                headers=self._get_headers(),
-                params={
-                    "q": "analytics",
-                    "posts": posts_param,
-                    "aggregation": "ALL_TIME",
-                },
-            )
-
-            if response.ok:
-                data = response.json()
-                elements = data.get("elements", [])
-
-                # Map results by post URN
-                analytics_by_post = {}
-                for element in elements:
-                    post_urn = element.get("post")
-                    if post_urn:
-                        analytics_by_post[post_urn] = {
-                            "impressions": element.get("totalImpressionCount", 0),
-                            "unique_impressions": element.get("uniqueImpressionsCount", 0),
-                            "reactions": element.get("reactionCount", 0),
-                            "comments": element.get("commentCount", 0),
-                            "shares": element.get("shareCount", 0),
-                            "engagement_rate": self._calculate_engagement_rate(element),
-                            "click_count": element.get("clickCount", 0),
-                            "raw_data": element,
-                        }
-
-                logger.info(
-                    "Retrieved post analytics",
-                    posts_requested=len(post_urns),
-                    posts_with_data=len(analytics_by_post),
-                )
-                return analytics_by_post
-
-            else:
-                logger.error(
-                    "Failed to get post analytics",
-                    status=response.status_code,
-                    response=response.text[:500],
-                )
-                return {}
-
-        except Exception as e:
-            logger.error("Error getting post analytics", error=str(e))
-            return {}
-
-    def _calculate_engagement_rate(self, analytics: dict[str, Any]) -> float:
-        """
-        Calculate engagement rate from analytics data.
-
-        Engagement rate = (reactions + comments + shares) / impressions * 100
-        """
-        impressions = float(analytics.get("totalImpressionCount") or 0)
-        if impressions == 0:
-            return 0.0
-
-        reactions = float(analytics.get("reactionCount") or 0)
-        comments = float(analytics.get("commentCount") or 0)
-        shares = float(analytics.get("shareCount") or 0)
-
-        total_engagement = reactions + comments + shares
-        return round((total_engagement / impressions) * 100, 2)
+        """Compatibility wrapper for callers requiring a complete set of results."""
+        report = self.analytics_report(post_urns, metrics)
+        if not report["success"] or report["partial"]:
+            raise RuntimeError(report.get("error", "Incomplete LinkedIn analytics."))
+        return dict(report["analytics"])
 
     def analyze_content_performance(
         self,
@@ -267,7 +352,17 @@ class LinkedInAnalyticsClient:
         post_urns = [
             urn for post in filtered_posts if isinstance(urn := post.get("id"), str) and urn
         ]
-        analytics = self.get_post_analytics(post_urns)
+        if len(post_urns) != len(filtered_posts) or len(post_urns) > 10:
+            return {"error": "Select a period with at most ten posts with valid URNs."}
+        report = self.analytics_report(post_urns)
+        if not report["success"] or report["partial"]:
+            return {
+                "error": report.get("error", "Incomplete LinkedIn analytics."),
+                "report": report,
+            }
+        analytics = report["analytics"]
+        if any("engagement_rate" not in totals for totals in analytics.values()):
+            return {"error": "Engagement rates require positive impressions for every post."}
 
         # Analyze performance
         analysis = self._compute_performance_metrics(filtered_posts, analytics)
@@ -349,8 +444,7 @@ class LinkedInAnalyticsClient:
             total_reactions += reactions
             total_comments += comments
             total_shares += shares
-            if engagement_rate > 0:
-                engagement_rates.append(engagement_rate)
+            engagement_rates.append(engagement_rate)
 
             # Determine media type
             media_type = self._get_post_media_type(post)

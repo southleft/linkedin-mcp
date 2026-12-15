@@ -342,12 +342,14 @@ async def test_audience_counts_each_author_once_and_separates_answered_questions
 async def test_ambiguous_publication_is_not_retried_via_legacy_client(ctx, monkeypatch):
     from linkedin_mcp.services.linkedin import posts_client
 
-    ctx.official_client = SimpleNamespace(is_authenticated=True, _access_token="fixture")
+    ctx.official_client = SimpleNamespace(
+        is_authenticated=True, _access_token="fixture", scopes=["w_member_social"]
+    )
     ctx.linkedin_client = AsyncMock()
     official = Mock()
     official.create_text_post.side_effect = TimeoutError("upstream")
     monkeypatch.setattr(posts_client, "LinkedInPostsClient", lambda **_: official)
-    result = await server.create_post("Example")
+    result = await server.create_post("Example", confirm_publish=True)
     assert not result["success"] and "unconfirmed" in result["error"]
     official.create_text_post.assert_called_once()
     ctx.linkedin_client.create_post.assert_not_awaited()

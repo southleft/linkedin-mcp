@@ -1,0 +1,26 @@
+{
+  "profile_id": "example-owner",
+  "browser_previews": [
+    {
+      "thread": "Avery Example",
+      "text": "Can you share an estimate for a design system audit?",
+      "direction": "inbound",
+      "group": false
+    },
+    {
+      "thread": "Riley Example",
+      "text": "Would you like a demo of our scheduling software?",
+      "direction": "inbound",
+      "group": false
+    }
+  ],
+  "browser_comments": [
+    {
+      "post_urn": "urn:li:share:123",
+      "author": "Sam Example",
+      "text": "How do you measure whether teams are using the components?",
+      "is_self": false,
+      "answered_by_me": false
+    }
+  ]
+}

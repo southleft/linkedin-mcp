@@ -3,6 +3,7 @@ Application constants for LinkedIn MCP Server.
 """
 
 # LinkedIn API Constants
+LINKEDIN_API_VERSION = "202611"
 LINKEDIN_BASE_URL = "https://www.linkedin.com"
 LINKEDIN_API_BASE = "https://api.linkedin.com"
 

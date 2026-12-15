@@ -112,7 +112,7 @@ class ServerSettings(EnvSettings):
 class SchedulerSettings(EnvSettings):
     """APScheduler configuration."""
 
-    enabled: bool = Field(default=True)
+    enabled: bool = Field(default=False)
     timezone: str = Field(default="UTC")
     max_instances: int = Field(default=3, ge=1, le=10)
     misfire_grace_time: int = Field(default=60, ge=1)
@@ -163,7 +163,7 @@ class RateLimitSettings(EnvSettings):
 class FeatureFlags(EnvSettings):
     """Feature flags for optional functionality."""
 
-    browser_fallback: bool = Field(default=True)
+    browser_fallback: bool = Field(default=False)
     analytics_tracking: bool = Field(default=True)
     post_scheduling: bool = Field(default=True)
 

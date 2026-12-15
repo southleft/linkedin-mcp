@@ -14,6 +14,8 @@ from typing import Any
 import httpx
 import structlog
 
+from linkedin_mcp.config.constants import LINKEDIN_API_VERSION
+
 logger = structlog.get_logger(__name__)
 
 
@@ -36,7 +38,7 @@ class LinkedInMarketingClient:
     V2_BASE = f"{API_BASE}/v2"
 
     # Current API version (YYYYMM format)
-    API_VERSION = "202501"
+    API_VERSION = LINKEDIN_API_VERSION
 
     def __init__(
         self,

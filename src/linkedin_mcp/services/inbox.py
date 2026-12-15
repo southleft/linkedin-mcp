@@ -96,7 +96,9 @@ def _dm(thread: Item) -> Item | None:
     }
 
 
-def pending_comments(post: Item, rows: list[Item]) -> list[Item]:
+def pending_comments(
+    post: Item, rows: list[Item], *, source: str | None = None
+) -> list[Item]:
     """Suppress the user's own comments and parents with a visible direct self-reply."""
     answered = {
         str(c["parent_comment"]) for c in rows if c.get("is_self") and c.get("parent_comment")
@@ -111,6 +113,7 @@ def pending_comments(post: Item, rows: list[Item]) -> list[Item]:
             {
                 "item_id": _key("comment", post["urn"], comment["id"]),
                 "channel": "comment",
+                "source": source,
                 "post_urn": post["urn"],
                 "post_excerpt": post.get("text", "")[:220],
                 "comment_id": comment["id"],
@@ -123,7 +126,10 @@ def pending_comments(post: Item, rows: list[Item]) -> list[Item]:
                 "received_at": _iso(comment["created_at"]),
                 "text": body[:1000],
                 "text_truncated": len(body) > 1000,
-                **triage(body, direction=direction, public=True),
+                **triage(
+                    body, direction=direction, public=True,
+                    profile_management=source == "official_api",
+                ),
             }
         )
     return items
@@ -201,7 +207,7 @@ async def _posts(
             )
             coverage[urn] = _coverage(result)
             if result["success"]:
-                pending = pending_comments(post, result["comments"])
+                pending = pending_comments(post, result["comments"], source=result.get("source"))
                 coverage[urn]["own_or_answered_excluded"] = result["count"] - len(pending)
                 items.extend(pending)
                 if post.get("comments") and int(post["comments"]) > result["count"]:

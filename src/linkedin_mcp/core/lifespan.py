@@ -48,32 +48,37 @@ async def init_official_client(settings: Settings) -> Any:
     """
     import time
 
-    from linkedin_mcp.services.linkedin.official_client import LinkedInOfficialClient
+    from linkedin_mcp.services.linkedin.official_client import (
+        LinkedInOfficialClient,
+        known_scopes,
+        renewal_command,
+    )
     from linkedin_mcp.services.storage.token_storage import get_official_token
 
     # Priority 1: Check system keychain for token
     token_data = get_official_token(include_expired=True)
 
     if token_data:
+        scopes = known_scopes(token_data.scopes)
         if token_data.is_expired:
             logger.warning(
                 "Official LinkedIn API token expired",
                 expired_at=token_data.expires_at.isoformat(),
+                recommendation=renewal_command(scopes),
             )
-            logger.info("Run: linkedin-mcp-auth oauth --force")
             return None
 
         if token_data.expires_soon:
             logger.warning(
                 "Official LinkedIn API token expires soon",
                 days_remaining=token_data.days_until_expiry,
+                recommendation=renewal_command(scopes),
             )
-            logger.info("Consider re-authenticating: linkedin-mcp-auth oauth --force")
 
         try:
             # Create client with token from keychain
             client = LinkedInOfficialClient(
-                scopes=token_data.scopes,
+                scopes=scopes,
                 client_id=settings.linkedin.client_id.get_secret_value()
                 if settings.linkedin.client_id else "",
                 client_secret=settings.linkedin.client_secret.get_secret_value()
@@ -87,14 +92,14 @@ async def init_official_client(settings: Settings) -> Any:
             logger.info(
                 "Official LinkedIn API client initialized from keychain",
                 days_remaining=token_data.days_until_expiry,
-                scopes=token_data.scopes,
+                scopes=scopes,
             )
             return client
 
         except Exception as e:
             logger.warning(
                 "Failed to initialize Official LinkedIn API client from keychain",
-                error=str(e),
+                error_type=type(e).__name__,
             )
             # Fall through to legacy file check
 
@@ -107,9 +112,8 @@ async def init_official_client(settings: Settings) -> Any:
         logger.info(
             "Official LinkedIn API disabled - no token found",
             keychain_checked=True,
-            legacy_path=str(token_path),
+            recommendation="linkedin-mcp-auth oauth --help",
         )
-        logger.info("Run: linkedin-mcp-auth oauth")
         return None
 
     try:
@@ -129,18 +133,19 @@ async def init_official_client(settings: Settings) -> Any:
                 if client._token_expires_at else "unknown",
             )
             logger.info(
-                "Consider migrating to keychain: linkedin-mcp-auth oauth --force"
+                "Consider migrating the OAuth token to the system keychain",
+                recommendation=renewal_command(client.scopes),
             )
             return client
         else:
             logger.warning("Official LinkedIn API token expired or invalid")
-            logger.info("Run: linkedin-mcp-auth oauth --force")
+            logger.info("Choose permissions with 'linkedin-mcp-auth oauth --help'.")
             return None
 
     except Exception as e:
         logger.warning(
             "Failed to initialize Official LinkedIn API client",
-            error=str(e),
+            error_type=type(e).__name__,
         )
         return None
 
@@ -285,7 +290,7 @@ async def init_marketing_client(_settings: Settings, official_client: Any) -> An
     if not official_client:
         logger.info(
             "Marketing API disabled - requires OAuth authentication",
-            recommendation="Run: linkedin-mcp-auth oauth",
+            recommendation="linkedin-mcp-auth oauth --help",
         )
         return None
 
@@ -316,7 +321,7 @@ async def init_marketing_client(_settings: Settings, official_client: Any) -> An
     except Exception as e:
         logger.warning(
             "Failed to initialize Marketing API client",
-            error=str(e),
+            error_type=type(e).__name__,
         )
         return None
 
@@ -339,7 +344,7 @@ async def init_ad_library_client(_settings: Settings, official_client: Any) -> A
     if not official_client:
         logger.info(
             "Ad Library API disabled - requires OAuth authentication",
-            recommendation="Run: linkedin-mcp-auth oauth",
+            recommendation="linkedin-mcp-auth oauth --help",
         )
         return None
 
@@ -370,7 +375,7 @@ async def init_ad_library_client(_settings: Settings, official_client: Any) -> A
     except Exception as e:
         logger.warning(
             "Failed to initialize Ad Library API client",
-            error=str(e),
+            error_type=type(e).__name__,
         )
         return None
 
@@ -756,7 +761,7 @@ async def shutdown_services(ctx: AppContext) -> None:
         try:
             await ctx.marketing_client.close()
         except Exception as e:
-            logger.warning("Error closing Marketing API client", error=str(e))
+            logger.warning("Error closing Marketing API client", error_type=type(e).__name__)
 
     # Close Ad Library API client
     if ctx.ad_library_client:
@@ -764,7 +769,7 @@ async def shutdown_services(ctx: AppContext) -> None:
         try:
             await ctx.ad_library_client.close()
         except Exception as e:
-            logger.warning("Error closing Ad Library API client", error=str(e))
+            logger.warning("Error closing Ad Library API client", error_type=type(e).__name__)
 
     # Close Professional Network Data API client (PRIMARY)
     if ctx.pnd_client:
@@ -856,7 +861,7 @@ async def lifespan(_server: "FastMCP") -> AsyncGenerator[AppContext, None]:
         if isinstance(official_result, BaseException):
             logger.warning(
                 "Official LinkedIn API initialization failed",
-                error=str(official_result),
+                error_type=type(official_result).__name__,
             )
         else:
             ctx.official_client = official_result
@@ -920,7 +925,7 @@ async def lifespan(_server: "FastMCP") -> AsyncGenerator[AppContext, None]:
                 marketing_client = await init_marketing_client(settings, ctx.official_client)
                 ctx.marketing_client = marketing_client
             except Exception as e:
-                logger.warning("Marketing API initialization failed", error=str(e))
+                logger.warning("Marketing API initialization failed", error_type=type(e).__name__)
 
         # Initialize Ad Library API client (depends on official client for OAuth token)
         if ctx.official_client:
@@ -928,7 +933,7 @@ async def lifespan(_server: "FastMCP") -> AsyncGenerator[AppContext, None]:
                 ad_library_client = await init_ad_library_client(settings, ctx.official_client)
                 ctx.ad_library_client = ad_library_client
             except Exception as e:
-                logger.warning("Ad Library API initialization failed", error=str(e))
+                logger.warning("Ad Library API initialization failed", error_type=type(e).__name__)
 
         # Initialize data provider with fallback chain (after all clients are ready)
         # Fallback order by RELIABILITY: pnd → fresh_data → enhanced → headless → primary

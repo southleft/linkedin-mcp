@@ -21,6 +21,7 @@ _RULES = (
     (
         "pitch",
         r"\b(?:we help|we offer|my services|our services|i help|we specialize|book a demo with us|"
+        r"(?:would you like|can i give you) (?:a |an )?(?:quick |short )?(?:demo|tour) of (?:our|my)|"
         r"(?:show|give|offer) you (?:a |our )?(?:demo|free)|interested in (?:our|my)|"
         r"(?:you|your team) (?:be )?(?:open to|interested in) (?:a |an )?(?:quick |short )?(?:call|demo))\b",
         "low",
@@ -63,12 +64,27 @@ _RULES = (
 )
 
 
-def triage(text: str, *, direction: str, public: bool, group: bool = False) -> dict[str, Any]:
+def triage(
+    text: str,
+    *,
+    direction: str,
+    public: bool,
+    group: bool = False,
+    profile_management: bool = False,
+) -> dict[str, Any]:
     """An intent is a review hint with quoted evidence, never a qualification decision."""
     value = " ".join(text.split()).replace("’", "'")
     intent, priority, evidence = "conversation", "normal", None
     action = "Read the context and decide whether a personal response would help."
     for label, pattern, rank, instruction in _RULES:
+        # Community Management data is for managing a profile, not sales prospecting.
+        if profile_management and label not in {
+            "sensitive",
+            "opt_out",
+            "question",
+            "acknowledgment",
+        }:
+            continue
         if match := re.search(pattern, value, re.IGNORECASE):
             intent, priority, evidence, action = label, rank, match.group(), instruction
             break

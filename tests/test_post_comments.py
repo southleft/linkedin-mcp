@@ -26,6 +26,7 @@ def oauth():
     return SimpleNamespace(
         _access_token="fake",
         is_authenticated=True,
+        scopes=["r_member_social_feed", "r_member_social"],
         get_my_profile=Mock(return_value={"id": "alice"}),
     )
 
@@ -555,3 +556,11 @@ async def test_pnd_missing_pagination_token_marks_short_response_incomplete():
     pnd._make_request = AsyncMock(return_value={"data": [{"id": "42", "text": "Hi"}], "total": 20})
     result = await read_post_comments(context(LinkedInDataProvider(pnd_client=pnd)), ACTIVITY)
     assert result["success"] and result["count"] == 1 and result["truncated"]
+
+
+async def test_unauthorized_discovery_skips_identity_and_finder():
+    member = oauth()
+    member.scopes = ["r_member_social_feed"]
+    result = await read_my_posts(context(official=member))
+    assert not result["success"] and "post_urns" in str(result["warnings"])
+    member.get_my_profile.assert_not_called()

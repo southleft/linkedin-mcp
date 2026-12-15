@@ -8,18 +8,51 @@ of the unofficial Voyager API.
 
 import json
 import secrets
+import ssl
 import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from socket import socket
 from typing import Any
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, unquote_plus, urlencode, urlparse
 
 import requests
 import structlog
 
 logger = structlog.get_logger()
+
+PROFILE_SCOPES = ("openid", "profile")
+SCOPE_FLAGS = {
+    "email": "--email",
+    "w_member_social": "--write-posts",
+    "w_member_social_feed": "--write-comments",
+    "r_member_social": "--read-posts",
+    "r_member_social_feed": "--read-comments",
+    "r_member_postAnalytics": "--read-analytics",
+}
+
+
+def parse_scopes(value: object) -> list[str]:
+    """Normalize LinkedIn's encoded scope string and previously saved scope lists."""
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        value = " ".join(value)
+    if not isinstance(value, str):
+        return []
+    return list(dict.fromkeys(unquote_plus(value).replace(",", " ").split()))
+
+
+def known_scopes(value: object) -> list[str]:
+    """Expose only recognized permissions in diagnostics, never raw credential metadata."""
+    return [s for s in parse_scopes(value) if s in PROFILE_SCOPES or s in SCOPE_FLAGS]
+
+
+def renewal_command(scopes: list[str]) -> str:
+    """Preserve the chosen permissions when renewing a token, including read-only access."""
+    flags = [flag for scope, flag in SCOPE_FLAGS.items() if scope in scopes]
+    if not flags and not set(PROFILE_SCOPES).issubset(scopes):
+        return "linkedin-mcp-auth oauth --help"
+    return "linkedin-mcp-auth oauth --force " + (" ".join(flags) or "--profile-only")
 
 
 class OAuthCallbackServer(HTTPServer):
@@ -29,11 +62,14 @@ class OAuthCallbackServer(HTTPServer):
     denied = False
     state: str
     callback_path: str
+    tls_context: ssl.SSLContext | None = None
 
     def get_request(self) -> tuple[socket, Any]:
-        # A browser can preconnect without immediately issuing a GET.
+        # Set a deadline before the TLS handshake as well as for the eventual GET.
         conn, address = super().get_request()
         conn.settimeout(min(5, self.timeout or 5))
+        if self.tls_context is not None:
+            conn = self.tls_context.wrap_socket(conn, server_side=True)
         return conn, address
 
 
@@ -80,12 +116,12 @@ class LinkedInOfficialClient:
     This client provides reliable access to LinkedIn's official API endpoints
     using proper OAuth 2.0 authentication flow.
 
-    Available endpoints with current scopes (openid, profile, email):
-    - /v2/userinfo: Get authenticated user's profile (name, email, picture)
+    The /v2/userinfo endpoint provides the signed-in member's profile.
+    Email requires separate consent.
 
     To enable more features, request additional products in the LinkedIn Developer Portal:
     - "Share on LinkedIn": Enables posting content (w_member_social scope)
-    - "Advertising API": Marketing and analytics
+    - "Community Management API": Comments, reactions and member post analytics
     """
 
     # OAuth endpoints
@@ -94,7 +130,7 @@ class LinkedInOfficialClient:
     API_BASE = "https://api.linkedin.com/v2"
 
     # Default scopes for Sign In with LinkedIn using OpenID Connect
-    DEFAULT_SCOPES = ["openid", "profile", "email"]
+    DEFAULT_SCOPES = list(PROFILE_SCOPES)
 
     def __init__(
         self,
@@ -112,13 +148,13 @@ class LinkedInOfficialClient:
             client_secret: LinkedIn app client secret
             redirect_uri: OAuth callback URL (must be registered in LinkedIn Developer Portal)
             token_path: Optional legacy token file to read. New tokens stay in memory.
-            scopes: OAuth scopes to request (defaults to openid, profile, email)
+            scopes: OAuth scopes to request (defaults to openid and profile)
         """
         self.client_id = client_id
         self.client_secret = client_secret
         self.redirect_uri = redirect_uri
         self.token_path = token_path
-        self.scopes = list(self.DEFAULT_SCOPES if scopes is None else scopes)
+        self.scopes = parse_scopes(self.DEFAULT_SCOPES if scopes is None else scopes)
 
         self._access_token: str | None = None
         self._token_expires_at: int | None = None
@@ -137,11 +173,13 @@ class LinkedInOfficialClient:
                 data = json.load(f)
 
             expires_at = data.get("expires_at", 0)
+            token = data.get("access_token")
+            if not isinstance(token, str) or not token.strip():
+                return False
             if expires_at > time.time():
-                self._access_token = data["access_token"]
+                self._access_token = token
                 self._token_expires_at = expires_at
-                if isinstance(data.get("scopes"), list):
-                    self.scopes = data["scopes"]
+                self.scopes = known_scopes(data.get("scopes", data.get("scope")))
                 logger.info("Loaded existing OAuth token", expires_in=int(expires_at - time.time()))
                 return True
             else:
@@ -187,7 +225,14 @@ class LinkedInOfficialClient:
 
         return f"{self.AUTH_URL}?{urlencode(params)}"
 
-    def authenticate_interactive(self, timeout: int = 120, force_consent: bool = False) -> bool:
+    def authenticate_interactive(
+        self,
+        timeout: int = 120,
+        force_consent: bool = False,
+        *,
+        tls_cert: Path | None = None,
+        tls_key: Path | None = None,
+    ) -> bool:
         """
         Start interactive OAuth flow with local callback server.
 
@@ -198,18 +243,52 @@ class LinkedInOfficialClient:
             timeout: Maximum seconds to wait for authentication
             force_consent: If True, forces LinkedIn to show the consent screen
                           even if user has already authorized the app
+            tls_cert: Browser-trusted local PEM certificate chain for HTTPS.
+            tls_key: Matching PEM key, used only by the local listener.
 
         Returns:
             True if authentication was successful
         """
-        parsed = urlparse(self.redirect_uri)
-        host = parsed.hostname
-        if host not in {"localhost", "127.0.0.1"} or parsed.scheme != "http" or timeout <= 0:
-            logger.error("Interactive OAuth needs a loopback callback and positive timeout")
+        try:
+            parsed = urlparse(self.redirect_uri)
+            port = parsed.port
+        except ValueError:
+            logger.error("Invalid OAuth callback URL or port")
+            return False
+        if (
+            parsed.scheme not in {"http", "https"}
+            or parsed.hostname not in {"localhost", "127.0.0.1"}
+            or not port
+            or parsed.username is not None
+            or any(c in "?#;\\" or ord(c) <= 32 for c in self.redirect_uri)
+            or timeout <= 0
+        ):
+            logger.error(
+                "Use an HTTP or HTTPS callback on localhost or 127.0.0.1 with an explicit "
+                "port and no credentials, query or fragment. Choose a positive timeout."
+            )
+            return False
+
+        tls_context = None
+        if parsed.scheme == "https":
+            if tls_cert is None or tls_key is None:
+                logger.error("An HTTPS callback requires both --tls-cert and --tls-key")
+                return False
+            try:
+                tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                # Do not let OpenSSL prompt for a password in a noninteractive host.
+                tls_context.load_cert_chain(tls_cert, tls_key, password=b"")
+            except (OSError, ValueError):
+                logger.error("Cannot load TLS certificate and key. Check the matching PEM files.")
+                return False
+        elif tls_cert is not None or tls_key is not None:
+            logger.error("Use an HTTPS callback when supplying --tls-cert and --tls-key")
             return False
 
         try:
-            with OAuthCallbackServer((host, parsed.port or 8765), OAuthCallbackHandler) as server:
+            # Always bind a literal loopback address, independent of local DNS configuration.
+            with OAuthCallbackServer(("127.0.0.1", port), OAuthCallbackHandler) as server:
+                server.tls_context = tls_context
                 server.state = secrets.token_urlsafe(32)
                 server.callback_path = parsed.path or "/"
                 url = self.get_authorization_url(server.state, force_consent=force_consent)
@@ -271,8 +350,13 @@ class LinkedInOfficialClient:
             expires_in = int(data.get("expires_in", 5184000))
             if not isinstance(access_token, str) or not access_token or expires_in <= 0:
                 return False
+            # OAuth allows an omitted scope field when all requested scopes were granted.
+            # An explicit empty or invalid value must never imply a full grant.
             if "scope" in data:
-                self.scopes = data["scope"].replace(",", " ").split()
+                granted = parse_scopes(data["scope"])
+                if not granted:
+                    return False
+                self.scopes = granted
 
             # Only the CLI persists new tokens, in the system keychain.
             self._access_token = access_token
@@ -426,17 +510,9 @@ class LinkedInOfficialClient:
             "token_valid_for": int(self._token_expires_at - time.time())
             if self._token_expires_at
             else 0,
-            "scopes": self.scopes,
+            "scopes": known_scopes(self.scopes),
             "api_base": self.API_BASE,
-            "available_features": [
-                "get_user_info",
-                "get_my_profile",
-            ],
-            "unavailable_features": [
-                "get_feed (requires Share on LinkedIn product)",
-                "search_people (not available in official API)",
-                "get_connections (requires additional permissions)",
-                "send_message (requires additional permissions)",
-                "create_post (requires Share on LinkedIn product)",
-            ],
+            "available_features": ["get_user_info", "get_my_profile"]
+            if self.is_authenticated and set(PROFILE_SCOPES).issubset(self.scopes)
+            else [],
         }
