@@ -1,6 +1,8 @@
 # LinkedIn MCP capabilities
 
-Start with the [offline demo](README.md#try-it-without-an-account), then use `get_auth_status` to see which grants the running MCP server actually loaded. The [setup guide](README.md#choose-what-to-connect) maps CLI options to the actions they enable.
+[Review-only setup](docs/setup.md) provides two tools. Use `demo_linkedin_inbox` for fictional inputs and `review_linkedin_items` to prioritize supplied text. It has no live tools, persistence or LinkedIn credentials. Your assistant drafts in chat.
+
+The rest of this reference describes the [full server](docs/connected.md). Use `get_auth_status` to inspect its loaded permissions before making live calls.
 
 ## Choose how to read each channel
 
@@ -61,9 +63,9 @@ Supplied observations always give partial coverage. Identical previews can merge
 
 ## Publishing and analytics
 
-- [Preview a post](README.md#publish-after-review) with `review_linkedin_post`. The post tools use the [Posts API](https://learn.microsoft.com/en-us/linkedin/marketing/community-management/shares/posts-api?view=li-lms-2026-11) and [Poll API](https://learn.microsoft.com/en-us/linkedin/marketing/community-management/shares/poll-post-api?view=li-lms-2026-11). Comments and reactions require their own write scope. This server acts as the authorized member. It does not publish as an organization.
-- [Review a thread](README.md#reply-in-the-right-thread) with `review_comment_thread`. The inbox checks up to three reply threads per post, prioritizing reported replies. The official page tools take `count` from 1 to 100 and a zero-based `start`. Follow `next_start` until it is null. If `truncated` is still true, report the gap. A missing count means unknown.
-- Use `get_my_post_analytics` for [official lifetime totals](README.md#measure-results). The defaults are `IMPRESSION`, `MEMBERS_REACHED`, `RESHARE`, `REACTION` and `COMMENT`. You can also request `POST_SAVE`, `POST_SEND`, `LINK_CLICKS`, `PREMIUM_CTA_CLICKS`, `FOLLOWER_GAINED_FROM_CONTENT` and `PROFILE_VIEW_FROM_CONTENT`. Omitting both `post_urns` and `aggregate` selects the three most recent posts via official discovery.
+- [Preview a post](docs/connected.md#publish-after-review) with `review_linkedin_post`. The post tools use the [Posts API](https://learn.microsoft.com/en-us/linkedin/marketing/community-management/shares/posts-api?view=li-lms-2026-11) and [Poll API](https://learn.microsoft.com/en-us/linkedin/marketing/community-management/shares/poll-post-api?view=li-lms-2026-11). Comments and reactions require their own write scope. This server acts as the authorized member. It does not publish as an organization.
+- [Review a thread](docs/connected.md#reply-in-the-right-thread) with `review_comment_thread`. The inbox checks up to three reply threads per post, prioritizing reported replies. The official page tools take `count` from 1 to 100 and a zero-based `start`. Follow `next_start` until it is null. If `truncated` is still true, report the gap. A missing count means unknown.
+- Use `get_my_post_analytics` for [official lifetime totals](docs/connected.md#measure-results). The defaults are `IMPRESSION`, `MEMBERS_REACHED`, `RESHARE`, `REACTION` and `COMMENT`. You can also request `POST_SAVE`, `POST_SEND`, `LINK_CLICKS`, `PREMIUM_CTA_CLICKS`, `FOLLOWER_GAINED_FROM_CONTENT` and `PROFILE_VIEW_FROM_CONTENT`. Omitting both `post_urns` and `aggregate` selects the three most recent posts via official discovery.
 - `analyze_post_audience` groups identifiable commenters and highlights questions without a visible self-reply. Treat missing authors and unseen replies as gaps. `analyze_my_content_performance`, `get_my_posting_recommendations` and `generate_my_content_calendar` use provider data. Timing suggestions use the server's timezone and are hypotheses to test. The older `get_post_analytics` uses a legacy client and cannot supply official impressions.
 
 ## Troubleshooting

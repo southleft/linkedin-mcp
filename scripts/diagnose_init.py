@@ -3,24 +3,29 @@
 
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
-
-from fastmcp import Client
-from fastmcp.client.transports import StdioTransport
+from typing import Any
 
 
-async def diagnose() -> None:
+async def diagnose() -> dict[str, Any]:
+    os.environ["FASTMCP_ENV_FILE"] = os.devnull
+    from fastmcp import Client
+    from fastmcp.client.transports import StdioTransport
+
     sample = json.loads((Path(__file__).resolve().parents[1] / "examples/inbox.json").read_text())
     with TemporaryDirectory() as home:
         transport = StdioTransport(
             command=sys.executable,
-            args=["-m", "linkedin_mcp.main"],
+            args=["-I", "-m", "linkedin_mcp.main"],
             cwd=home,
+            log_file=Path(home) / "stderr.log",
             env={
                 "HOME": home,
                 "USERPROFILE": home,
+                "LINKEDIN_MCP_IGNORE_DOTENV": "1",
                 "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring",
                 "SESSION_COOKIE_PATH": str(Path(home) / "session_cookies.json"),
                 "DATABASE_URL": "sqlite+aiosqlite:///:memory:",
@@ -66,19 +71,15 @@ async def diagnose() -> None:
                 preview = (await client.call_tool(name, params)).data
                 if preview["success"] or preview.get("confirmation_required") != confirmation:
                     raise RuntimeError(f"Unexpected preview from {name}")
-            print(
-                json.dumps(
-                    {
-                        "stdio": "ok",
-                        "tools": len(tools),
-                        "prompts": len(prompts),
-                        "sample": report["summary"]["by_intent"],
-                        "recorded": report["recorded"],
-                        "post_and_reply_previews": "ok",
-                    }
-                )
-            )
+            return {
+                "stdio": "ok",
+                "tools": len(tools),
+                "prompts": len(prompts),
+                "sample": report["summary"]["by_intent"],
+                "recorded": report["recorded"],
+                "post_and_reply_previews": "ok",
+            }
 
 
 if __name__ == "__main__":
-    asyncio.run(diagnose())
+    print(json.dumps(asyncio.run(diagnose())))

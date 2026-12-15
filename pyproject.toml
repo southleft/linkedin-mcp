@@ -93,11 +93,15 @@ build-backend = "hatchling.build"
 include = [
     "/src/linkedin_mcp/**/*.py", "/tests/**/*.py", "/examples/*.json",
     "/README.md", "/CAPABILITIES.md", "/CHANGELOG.md", "/LICENSE", "/.env.example",
-    "/pyproject.toml", "/uv.lock", "/scripts/diagnose_init.py",
+    "/pyproject.toml", "/uv.lock", "/scripts/diagnose_init.py", "/scripts/setup.py",
+    "/docs/*.md",
 ]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/linkedin_mcp"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"examples/inbox.json" = "linkedin_mcp/inbox_sample.json"
 
 [tool.ruff]
 target-version = "py312"

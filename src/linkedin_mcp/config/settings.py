@@ -4,6 +4,7 @@ Pydantic Settings for LinkedIn MCP Server.
 Provides type-safe configuration with validation and environment variable loading.
 """
 
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -33,7 +34,10 @@ PROJECT_ROOT = _get_project_root()
 class EnvSettings(BaseSettings):
     """Read each section from the same .env even when launched outside the checkout."""
 
-    model_config = SettingsConfigDict(env_file=PROJECT_ROOT / ".env", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=None if os.getenv("LINKEDIN_MCP_IGNORE_DOTENV") == "1" else PROJECT_ROOT / ".env",
+        extra="ignore",
+    )
 
 
 class LinkedInSettings(EnvSettings):

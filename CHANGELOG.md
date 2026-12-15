@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+- Run a readable sample inbox with Python alone. Register a review-only MCP in Codex or Claude Code, or generate a client configuration with absolute paths. Setup verifies a real stdio session before registration.
+- Separate the two local review tools from the full server. Existing installations keep their original tools. See [setup](docs/setup.md) and [account connections](docs/connected.md).
+
 ## [0.4.0] - 2026-12-15
 
 ### Added
@@ -18,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Upgrade notes
 
 - Post publication requires `confirm_publish=true`. Draft publication also requires the exact approved `expected_content`. Edits use `confirm_edit=true`. Comment and reaction creation use `confirm_send=true`. Post, comment and reaction deletion require `confirm_delete=true`.
-- Member posting uses official OAuth only. Use `--write-posts` for posts and `--write-comments` for comments and reactions. Email is opt-in. Combine needed flags in one grant. Review [app requirements](README.md#choose-what-to-connect).
+- Member posting uses official OAuth only. Use `--write-posts` for posts and `--write-comments` for comments and reactions. Email is opt-in. Combine needed flags in one grant. Review [app requirements](docs/connected.md#choose-what-to-connect).
 - Use absolute local media paths or a supported image data URL. Remote downloads, silent truncation and unsupported image edits were removed. Check uncertain writes before trying again.
 - Versioned clients use LinkedIn 202611. The official analytics tool now requests each metric separately with a limit of 50 pairs. Its default discovery limit is three. It reports coverage, missing counts and errors separately.
 - General browser fallback and the idle scheduler now default off. `--observations` skips all live sources unless explicitly combined with a post lookup. Supplied comments and live post options are mutually exclusive.

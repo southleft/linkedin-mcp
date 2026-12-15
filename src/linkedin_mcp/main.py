@@ -5,29 +5,28 @@ Starts the MCP server with the configured transport.
 FastMCP handles lifespan management automatically via the lifespan parameter in server.py.
 """
 
+import os
 import sys
 
-from linkedin_mcp.server import mcp
 
-
-def main() -> None:
-    """Main entry point for the LinkedIn MCP Server.
-
-    FastMCP handles all lifecycle management including:
-    - Lifespan context (initialization/shutdown)
-    - Transport selection (stdio by default)
-    - Signal handling
-    """
+def main(*, stdio: bool = False) -> None:
+    """Keep client registrations on stdio regardless of the host's working directory."""
+    if stdio:
+        os.environ["FASTMCP_ENV_FILE"] = os.devnull
     try:
-        # mcp.run() handles everything - lifespan is registered in server.py
-        mcp.run()
+        from linkedin_mcp.server import mcp
+
+        if stdio:
+            mcp.run(transport="stdio", show_banner=False)
+        else:
+            mcp.run()
     except KeyboardInterrupt:
         print("\nServer stopped by user", file=sys.stderr)
         sys.exit(0)
     except Exception as e:
-        print(f"Server error: {e}", file=sys.stderr)
+        print(f"Server error ({type(e).__name__}). Check the local settings.", file=sys.stderr)
         sys.exit(1)
 
 
 if __name__ == "__main__":
-    main()
+    main(stdio=True)
