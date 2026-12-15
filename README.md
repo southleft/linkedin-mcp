@@ -9,7 +9,7 @@ Review incoming questions, prepare replies in the right comment thread, and publ
 Install [uv](https://docs.astral.sh/uv/) and use Python 3.12 or newer. The sample contains two fictional DM previews and one comment.
 
 ```sh
-git clone https://github.com/southleft/linkedin-mcp.git
+git clone https://github.com/tpitre/linkedin-mcp.git
 cd linkedin-mcp
 uv sync --locked
 uv run --locked linkedin-mcp-inbox --observations --preview --details < examples/inbox.json

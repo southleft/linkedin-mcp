@@ -76,9 +76,9 @@ dev = [
 ]
 
 [project.urls]
-Repository = "https://github.com/southleft/linkedin-mcp"
-Changelog = "https://github.com/southleft/linkedin-mcp/blob/master/CHANGELOG.md"
-Issues = "https://github.com/southleft/linkedin-mcp/issues"
+Repository = "https://github.com/tpitre/linkedin-mcp"
+Changelog = "https://github.com/tpitre/linkedin-mcp/blob/master/CHANGELOG.md"
+Issues = "https://github.com/tpitre/linkedin-mcp/issues"
 
 [project.scripts]
 linkedin-mcp = "linkedin_mcp.main:main"
