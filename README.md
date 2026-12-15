@@ -4,6 +4,10 @@ Review incoming questions, prepare replies in the right comment thread, and publ
 
 **[Try the demo](#try-it-without-an-account)** · [Connect a client](#connect-an-mcp-client) · [Choose permissions](#choose-what-to-connect) · [Review a thread](#reply-in-the-right-thread) · [All tools](CAPABILITIES.md) · [Changes in 0.4](CHANGELOG.md)
 
+**Who’s still waiting on me?** · 60-second trailer · [Read the transcript](docs/trailer.md)
+
+https://github.com/user-attachments/assets/6a925dd7-9826-4ee4-a31d-e93438e51370
+
 ## Try it without an account
 
 Install [uv](https://docs.astral.sh/uv/) and use Python 3.12 or newer. The sample contains two fictional DM previews and one comment.
